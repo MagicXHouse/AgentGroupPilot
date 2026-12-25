@@ -354,7 +354,7 @@ function inspector(n) {
     w = pos && store.windows[pos.id]
   const people = f.members.filter((m) => allows(n, m))
   const j = lastJob(r, f.task),
-    updates = (j?.error || j?.answer || j?.text || r.note || taskOf().goal).slice(0, 300)
+    updates = (failureText(j) || j?.answer || j?.text || r.note || taskOf().goal).slice(0, 300)
   return `<aside class="info">
  <div class="sectiontitle" style="margin-bottom:0"><h2>成员详情</h2>${btn('config', icon('settings', 15) + '配置', 'ghost compact', n.id)}</div>
  <div class="row">${av(n, 'lg')}<div class="grow"><div class="person ellipsis">${esc(n.name)}</div><div class="fine">${r.tool} · ${n.lead ? '工头' : '打工仔'}</div></div>${statusTag(n)}</div>
@@ -379,7 +379,7 @@ function logs() {
     .reverse()
     .map(
       (j) =>
-        `<button class="actline" data-act="record" data-k="${j.id}"><time>${stamp(j)}</time>${av(person(j.node) || {}, 'tiny')}<strong>${esc(person(j.node)?.name)}</strong>${statusTagFor(j)}${narrowTitle(j.error || j.answer || j.text, 'grow')}</button>`,
+        `<button class="actline" data-act="record" data-k="${j.id}"><time>${stamp(j)}</time>${av(person(j.node) || {}, 'tiny')}<strong>${esc(person(j.node)?.name)}</strong>${statusTagFor(j)}${narrowTitle(failureText(j) || j.answer || j.text, 'grow')}</button>`,
     )
 }
 function statusTagFor(j) {
@@ -569,6 +569,37 @@ function dispatchHtml(job, f) {
     return '派工内容不完整，可在详情查看原文。'
   }
 }
+function failureText(job) {
+  // Older versions stored the raw app-server rejection only.
+  if (/^thread\/resume\b.*already has an active writer/i.test(job?.error || ''))
+    return 'Codex 原会话被占用，这条消息未发送。重试时如果仍被占用，会从上次对话创建分支，无需退出 Codex。'
+  return job?.error
+}
+function retryWarning(request, reply) {
+  if (request !== reply || request.targets || isDispatch(request))
+    return '重发会从你的原始提问重新开始协作，可能重复派工。'
+  if (
+    request.turn ||
+    request.provider ||
+    reply.status !== 'failed' ||
+    /超时|运行时已退出|turn\/start|session\/prompt/.test(reply.error)
+  )
+    return '上次操作可能已经执行。请先核对结果，避免重复操作。'
+  return ''
+}
+function failurePanel(request, reply, canRetry) {
+  if (!reply.error) return ''
+  const error = failureText(reply)
+  if (!canRetry || !['failed', 'stopped', 'unknown'].includes(reply.status))
+    return `<div class="err">${esc(error)}</div>`
+  if (records.some((j) => j.retryOf === request.id))
+    return '<div class="fine">这条消息已重发，原始错误可在详情查看。</div>'
+  const warn = retryWarning(request, reply)
+  return `<div class="failed-message">
+    <div>${esc(error)}</div>
+    <div class="row">${btn('retry', icon('follow', 14) + (warn ? '核对后重试' : '重试'), 'button compact', request.id)}
+    ${btn('editRetry', icon('pen', 14) + '编辑重发', 'textlink compact', request.id)}</div></div>`
+}
 function transcript({ n, t, r, f, old }, messages, expanded) {
   const turns = expanded ? messages.all : messages.turns
   const head = `<div class="box"><strong>${esc(t.name)}</strong><div class="fine remark">${esc(t.goal)}</div>
@@ -585,6 +616,10 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
     turns
       .map(({ request, reply, human }) => {
         const dispatch = isDispatch(reply)
+        const branch =
+          request.forkedFrom || reply.forkedFrom
+            ? '<div class="branch-note">原会话被占用，已保留上下文并在新分支继续。后续消息不会同步到原会话。</div>'
+            : ''
         let body = ''
         if (!dispatch) body = answerHtml(reply)
         else if (expanded) body = dispatchHtml(reply, f)
@@ -594,11 +629,11 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
             ? btn('forward', '转给同事', 'textlink compact', reply.id)
             : ''
         const input = human
-          ? `<div class="human"><small>你 · ${stamp(request)}</small><div class="bubble">${esc(request.text)}</div></div>`
+          ? `<div class="human"><small>你 · ${request.retryOf ? '重发 · ' : ''}${stamp(request)}</small><div class="bubble">${esc(request.text)}</div></div>`
           : `<div class="internal" data-chain="${esc(request.chain)}"><strong>${esc(request.source)} · ${stamp(request)}</strong><div class="prose">${formatted(readable(request))}</div></div>`
         return `${input}
  <div class="reply${expanded && dispatch ? ' dispatch' : ''}" data-chain="${esc(reply.chain)}">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(reply)}${btn('record', '详情', 'textlink compact', reply.id)}${forward}</div>
- <div class="prose">${body || (busy(reply) ? '等待回复…' : '')}</div>${reply.error ? '<div class="err">' + esc(reply.error) + '</div>' : ''}</div></div>`
+ ${branch}<div class="prose">${body || (busy(reply) ? '等待回复…' : '')}</div>${failurePanel(request, reply, human && !old)}</div></div>`
       })
       .join('')
   )
@@ -1328,6 +1363,42 @@ function doSend() {
     draft: draftKey(c),
   })
 }
+function retryMessage(c, key, edit) {
+  if (!c || c.old) return msg('旧会话只读')
+  if (busy(lastJob(c.r))) return msg('请等当前回复完成再重试')
+  const turn = conversation(c.r, c.t.id).turns.find((x) => x.request.id === key)
+  if (!turn) return msg('会话已变更，请重新选择消息')
+  const { request, reply } = turn
+  const warning = retryWarning(request, reply)
+  const auto = request.auto ?? $('#auto').checked
+  const resend = (text) => {
+    if (edit && !text?.trim()) return msg('请输入要重发的内容')
+    if (busy(lastJob(c.r))) return msg('该会话正在工作，请稍后再试')
+    command('retry', {
+      flow: c.f.key,
+      task: c.t.id,
+      node: c.n.id,
+      sid: c.r.sid,
+      rev: revision,
+      retryOf: key,
+      auto,
+      ...(edit ? { text } : {}),
+    })
+  }
+  if (!edit && !warning) return resend()
+  const target = request.targets?.length
+    ? '重新转给 ' + request.targets.map((k) => person(k, c.f)?.name || '原成员').join('、')
+    : '发给 ' + c.n.name + (auto ? ' · 允许协作' : ' · 仅此 AI 回复')
+  form(
+    edit ? '编辑重发' : '核对后重试',
+    `<div class="fine">${esc(target)}</div>${warning ? '<div class="err">' + esc(warning) + '</div>' : ''}
+    ${edit ? field('消息', 'text', request.text, 8) : '<div class="remark">' + esc(request.text) + '</div>'}`,
+    edit ? '发送修改后的消息' : '确认重试',
+    (v) => resend(v.text),
+  )
+  $('.modal', overlay).dataset.retry = key
+  if (edit) $('textarea', overlay).focus()
+}
 function forwardToPeers(c, job) {
   if (c.old || busy(lastJob(c.r))) return msg('请先结束当前协作')
   const peers = c.f.members.filter((m) => allows(c.n, m))
@@ -1366,7 +1437,7 @@ function showRecord(k) {
     t = taskOf(f, j.task)
   dialog(
     n.name + ' · ' + jobStates[j.status][0],
-    `<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
+    `<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${j.forkedFrom ? kv('分支来源', j.forkedFrom) : ''}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
     (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
       btn('openRecord', '打开对应会话', 'primary', j.id),
   )
@@ -1452,6 +1523,10 @@ function action(el) {
       break
     case 'record':
       showRecord(k)
+      break
+    case 'retry':
+    case 'editRetry':
+      retryMessage(ctx, k, a === 'editRetry')
       break
     case 'toggleTeam':
       toggleTeam()
@@ -2011,6 +2086,10 @@ function sync(event) {
       }
       break
     }
+    case 'retried':
+      if ($('.modal', overlay)?.dataset.retry === packet.retryOf) dismissModal()
+      $('.chatlog')?.scrollTo(0, $('.chatlog').scrollHeight)
+      break
     case 'sent':
       if (userText[packet.draft]?.trim() === packet.text) userText[packet.draft] = ''
       break

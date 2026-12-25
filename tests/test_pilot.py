@@ -142,6 +142,61 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ask(sid='old')
 
+    def test_retry_preserves_original_and_rebinds_session_after_fork(self):
+        self.ask()
+        original = self.finish()[0]
+        def occupied(*args):
+            raise runtimes.WriterBusy('会话被占用')
+        self.engine.runner = occupied
+        self.ask(text='original', auto=False)
+        failed = self.finish()[-1]
+        self.assertTrue(failed['writerBusy'])
+        retry = dict(cmd='retry', retryOf=failed['id'])
+        with self.assertRaises(ValueError):
+            self.ask(task='b', **retry)
+        def fork(cfg, tool, cwd, write, session, prompt, stop, track, progress):
+            self.assertEqual(cfg['previous_turn'], original['turn'])
+            self.assertEqual(session, original['provider'])
+            self.assertIn('edited', prompt)
+            track('branch', 'second', 'model', 'high')
+            return 'done'
+        self.engine.runner = fork
+        self.ask(text='edited', **retry)
+        child = self.finish()[-1]
+        self.assertEqual(child['status'], 'done')
+        self.assertEqual(child['forkedFrom'], original['provider'])
+        self.assertEqual(child['sid'], original['sid'])
+        self.assertFalse(child['auto'])
+        self.assertEqual(failed['text'], 'original')
+        self.assertIn('retried', [e['kind'] for e in self.events])
+        with self.assertRaises(ValueError):
+            self.ask(**retry)
+        self.engine.runner = self.run_cli
+        self.ask()
+        self.finish()
+        self.assertEqual(self.calls[-1][1], 'branch')
+
+    def test_retry_replays_user_text_only_and_refuses_private_feedback(self):
+        def reply(text):
+            if '来自协作回传' in text:
+                raise RuntimeError('failed summary')
+            return 'review' if '来自boss' in text else send('one')
+        self.reply = reply
+        self.ask(text='user request')
+        root, peer, summary = self.finish()
+        self.assertEqual(summary['status'], 'failed')
+        for job in (peer, summary):
+            with self.assertRaises(ValueError):
+                self.ask(job['node'], cmd='retry', retryOf=job['id'])
+        self.reply = lambda text: 'ok'
+        self.engine.handle(dict(cmd='retry', window='w', retryOf=root['id'], auto=True,
+                                rev=1, flow='f', task='a', sid=root['sid'], node='boss'))
+        retried = self.finish()[-1]
+        self.assertEqual(retried['text'], 'user request')
+        self.assertEqual(retried['status'], 'done')
+        with self.assertRaises(ValueError):
+            self.ask(cmd='retry', retryOf=retried['id'])
+
     def test_persistence_and_no_automatic_replay(self):
         self.ask()
         job = self.finish()[0]
@@ -360,6 +415,50 @@ class ReferenceTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_writer_recovery_forks_only_before_send_and_checks_the_branch(self):
+        class Peer:
+            status, parent, sandbox = 'completed', 'old', 'readOnly'
+            error = 'thread/resume · thread old already has an active writer'
+
+            def call(self, method, params, **kwargs):
+                calls.append((method, params))
+                if method == 'thread/resume':
+                    raise RuntimeError(self.error)
+                if method == 'thread/turns/list':
+                    return dict(data=[dict(id='last', status=self.status)])
+                if method == 'thread/fork':
+                    return dict(thread=dict(id='new', forkedFromId=self.parent), cwd='.',
+                                sandbox=dict(type=self.sandbox))
+                if method == 'turn/start':
+                    return dict(turn=dict(id='turn'))
+
+            def events(self):
+                yield dict(method='item/completed', params=dict(threadId='new', turnId='turn',
+                           item=dict(type='agentMessage', text='ok')))
+                yield dict(method='turn/completed', params=dict(threadId='new', turn=dict(id='turn',status='completed')))
+
+        peer, calls, tracked = Peer(), [], []
+        def run():
+            return runtimes.codex(peer, '.', 'read-only', 'model', 'old', 'hi',
+                                  lambda *args: tracked.append(args), print, previous_turn='checkpoint')
+        self.assertEqual(run(), 'ok')
+        self.assertEqual([args['threadId'] for method, args in calls if method == 'turn/start'], ['new'])
+        self.assertEqual(dict(calls)['thread/fork']['lastTurnId'], 'checkpoint')
+        self.assertEqual(dict(calls)['thread/fork']['sandbox'], 'read-only')
+        self.assertEqual(tracked[-1][:2], ('new', 'turn'))
+        for field, value in [('status', 'inProgress'), ('parent', 'other'), ('sandbox', 'workspaceWrite'),
+                             ('error', 'permission denied')]:
+            calls.clear()
+            tracked.clear()
+            peer = Peer()
+            setattr(peer, field, value)
+            with self.assertRaises(RuntimeError):
+                run()
+            self.assertFalse(tracked)
+            self.assertNotIn('turn/start', dict(calls))
+            if field in ('status', 'error'):
+                self.assertNotIn('thread/fork', dict(calls))
+
     def test_codex_ignores_commentary_and_foreign_turn(self):
         class Peer:
             def call(self, method, params, **kwargs):

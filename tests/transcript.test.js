@@ -69,6 +69,32 @@ test('one question and the final response survive multiple rounds of delegation'
   assert.match(full, /内部回复/)
 })
 
+test('old writer errors offer one click retry, but only on the original user session', () => {
+  const failed = {
+    ...request,
+    status: 'failed',
+    error: 'thread/resume · thread old already has an active writer',
+  }
+  const html = transcript([failed])
+  assert.match(html, /原会话被占用/)
+  assert.match(html, /data-act="retry"/)
+  assert.match(html, /data-act="editRetry"/)
+  assert.doesNotMatch(html, /active writer|核对后重试/)
+  const retried = { ...request, id: 'q2', chain: 'b', answer: 'ready', retryOf: 'q', forkedFrom: 'old' }
+  const after = transcript([failed, retried])
+  assert.match(after, /新分支/)
+  assert.doesNotMatch(after, /data-act="retry"/)
+  const recipient = transcript([assign, { ...work, status: 'failed', error: 'failed' }], true, peer)
+  assert.doesNotMatch(recipient, /data-act="retry"|data-act="editRetry"/)
+})
+
+test('a failed summary retries the user question, not feedback, and warns of repeated work', () => {
+  const html = transcript([assign, work, { ...final, status: 'failed', error: 'failed', answer: '' }])
+  assert.match(html, /data-act="retry" data-k="q"/)
+  assert.match(html, /核对后重试/)
+  assert.doesNotMatch(html, /内部回复/)
+})
+
 test('peer sessions hide delegated work, including when the sender is named 你', () => {
   const jobs = [
     assign,

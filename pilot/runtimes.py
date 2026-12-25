@@ -119,7 +119,34 @@ def initialize_codex(peer, experimental=False):
     peer.call('initialized', {}, notify=True)
 
 
-def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on_limits=None):
+class WriterBusy(RuntimeError):
+    """The original thread belongs to another client. No prompt was sent."""
+
+
+def fork_idle_thread(peer, options, previous_turn):
+    """Continue at a persisted checkpoint without disturbing the original writer."""
+    parent = options['threadId']
+    try:
+        turns = peer.call('thread/turns/list', dict(threadId=parent, limit=1,
+                          sortDirection='desc', itemsView='notLoaded'))['data']
+        if not turns or turns[0]['status'] != 'completed':
+            raise WriterBusy('Codex 原会话被占用，最后一轮尚未完成。消息未发送，请先核对原会话再重试。')
+        # Don't silently carry over later messages from the other client.
+        anchor = previous_turn or turns[0]['id']
+        result = peer.call('thread/fork', dict(options, lastTurnId=anchor, excludeTurns=True))
+        child = result['thread']
+        if (not child['id'] or child['id'] == parent or child.get('forkedFromId') != parent
+                or Path(result['cwd']).resolve() != Path(options['cwd']).resolve()):
+            raise WriterBusy('无法确认 Codex 分支来源或工作目录，消息未发送。')
+        return result
+    except (WriterBusy, InterruptedError):
+        raise
+    except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
+        raise WriterBusy('Codex 原会话被占用，未能创建上下文分支。消息未发送，请稍后重试或用新会话接手。') from exc
+
+
+def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on_limits=None,
+          previous_turn=None):
     initialize_codex(peer, bool(roots))
     options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
     if model:
@@ -128,13 +155,21 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
         options['threadId'] = session
     elif roots:
         options['dynamicTools'] = [references.TOOL]
-    result = peer.call('thread/resume' if session else 'thread/start', options)
+    # Only recover a specific resume rejection, never replay a started turn.
+    forked = False
+    try:
+        result = peer.call('thread/resume' if session else 'thread/start', options)
+    except RuntimeError as exc:
+        if not session or f'thread {session} already has an active writer' not in str(exc):
+            raise
+        result = fork_idle_thread(peer, options, previous_turn)
+        forked = True
     expected = 'workspaceWrite' if mode == 'workspace-write' else 'readOnly'
     reported = (result.get('sandbox') or {}).get('type')
     if reported != expected:
         raise RuntimeError(f'Codex 返回权限 {reported}，与所选的 {mode} 不符，未发送。请检查本机权限设置。')
     thread = result['thread']['id']
-    if session and thread != session:
+    if session and not forked and thread != session:
         raise RuntimeError('恢复的 Codex 会话不匹配')
     resolved = result.get('model') or result['thread'].get('model')
     effort = result.get('reasoningEffort') or result['thread'].get('reasoningEffort')
@@ -241,7 +276,8 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     try:
         params = (peer, str(cwd), mode, model, session, prompt, track, progress)
         if is_codex:
-            answer = codex(*params, roots=config.get('references', ()), on_limits=config.get('on_limits'))
+            answer = codex(*params, roots=config.get('references', ()), on_limits=config.get('on_limits'),
+                           previous_turn=config.get('previous_turn'))
         else:
             answer = deepseek(*params)
         if not answer or not answer.strip():

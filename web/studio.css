@@ -63,6 +63,32 @@ button.actline {
   border-radius: 8px;
   margin-top: 8px;
 }
+.failed-message,
+.branch-note {
+  font-size: 13px;
+  padding: 11px 14px;
+  border-radius: 9px;
+  line-height: 1.7;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+.branch-note {
+  background: #f1f2ff;
+  color: #4e49aa;
+}
+.failed-message {
+  background: #fff6ed;
+  color: #8a471e;
+}
+.failed-message > :first-child {
+  white-space: pre-wrap;
+}
+.failed-message .row {
+  margin-top: 9px;
+  flex-wrap: wrap;
+  gap: 5px;
+  white-space: normal;
+}
 .modal .kv strong {
   overflow-wrap: anywhere;
   min-width: 0;

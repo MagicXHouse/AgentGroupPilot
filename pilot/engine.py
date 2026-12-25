@@ -104,9 +104,11 @@ class Engine:
                     for job in self.jobs.values():
                         if job['chain'] == chain.id and job['status'] in ACTIVE:
                             self.update(job, status='stopping')
-            elif cmd == 'send':
+            elif cmd in ('send', 'retry'):
                 if request['rev'] != self.rev:
                     raise ValueError('配置有变化，请核对后再发送')
+                if cmd == 'retry':
+                    request = self._retry_request(request)
                 self.start(request, source)
 
     def _publish_account(self, **changes):
@@ -232,6 +234,21 @@ class Engine:
         self.rev, self.board = rev + 1, board
         self.emit(dict(kind='board', board=board, rev=self.rev))
 
+    def _retry_request(self, req):
+        """Rebuild a failed user request, never a peer's private feedback."""
+        original = self.jobs.get(req['retryOf'])
+        if (not original or original['source'] != '你'
+                or any(original[k] != req[k] for k in ('flow', 'node', 'task', 'sid'))):
+            raise ValueError('请在原来的任务和会话中重试')
+        jobs = [j for j in self.jobs.values() if j['chain'] == original['chain']]
+        last = next(j for j in reversed(jobs) if j['sid'] == original['sid'])
+        if jobs[0] is not original or last['status'] not in ('failed', 'unknown', 'stopped'):
+            raise ValueError('只有未完成的用户消息可以重试')
+        if any(j.get('retryOf') == original['id'] for j in self.jobs.values()):
+            raise ValueError('这条消息已经重发，请查看最新回复')
+        return dict(req, text=req.get('text', original['text']), targets=original.get('targets'),
+                    auto=original.get('auto', req.get('auto', False)))
+
     def start(self, req, source):
         chain = Chain(self.board, req['flow'], req['task'], bool(req['auto']))
         ctx = chain.get(req['node'])
@@ -253,14 +270,17 @@ class Engine:
             chain.auto = False
         self.active[chain.id] = chain
         self.busy[sid] = chain.id
-        job = self._new(chain, ctx, '你', req['text'], targets)
-        if not targets:
+        retry = req.get('retryOf') if req.get('cmd') == 'retry' else None
+        job = self._new(chain, ctx, '你', req['text'], targets, retry)
+        if retry:
+            self.emit(dict(kind='retried', target=source, retryOf=retry))
+        elif not targets:
             self.emit(dict(kind='sent', target=source, draft=req['draft'], text=req['text']))
         worker = threading.Thread(target=self._root, args=(chain, ctx, job), daemon=True)
         self.threads.add(worker)
         worker.start()
 
-    def _new(self, chain, ctx, source, text, targets=None):
+    def _new(self, chain, ctx, source, text, targets=None, retry=None):
         with self.lock:
             if chain.stop.is_set():
                 raise InterruptedError('已停止')
@@ -270,7 +290,9 @@ class Engine:
             _, _, node, run, _ = ctx
             job = dict(id=uid(), chain=chain.id, flow=chain.flow, task=chain.task, node=node['id'],
                        sid=run['sid'], tool=run['tool'], source=source, text=text, targets=targets,
-                       answer='', error='', at=time.time(), status='running')
+                       answer='', error='', at=time.time(), status='running', auto=chain.auto)
+            if retry:
+                job['retryOf'] = retry
             if not targets:
                 setting = 'codexModel' if run['tool'] == 'Codex' else 'model'
                 job['requestedModel'] = chain.board['settings'].get(setting) or (
@@ -332,6 +354,7 @@ class Engine:
         except Exception as exc:
             cancelled = chain.stop.is_set()
             self.update(job, status='stopped' if cancelled else 'failed',
+                        writerBusy=isinstance(exc, runtimes.WriterBusy),
                         error='已停止本次协作' if cancelled else (str(exc)[:600] or '运行失败'))
         finally:
             with self.lock:
@@ -365,12 +388,16 @@ class Engine:
         writable = node['perm'] == '允许写入'
         with self.lock:
             row = self.db.execute('SELECT * FROM sessions WHERE sid=?', (sid,)).fetchone()
+            previous_turn = None
+            if row and run['tool'] == 'Codex':
+                previous_turn = next((j['turn'] for j in reversed(self.jobs.values())
+                                      if j['sid'] == sid and j.get('provider') == row[1] and j.get('turn')), None)
         if row and row[2:] != (str(cwd), node['perm']):
             raise ValueError('工作目录或权限已变，请先用「新会话接手」创建干净会话')
         filtered = [m for m in peers if m['id'] in permissions]
         docs = materials(cwd, node['docs'])
         config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d],
-                      on_limits=self._limits_updated)
+                      on_limits=self._limits_updated, previous_turn=previous_turn)
         prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
                               job['text'], bool(permissions), docs)
 
@@ -379,6 +406,8 @@ class Engine:
                 with self.db:
                     self.db.execute('INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)',
                                     (sid, provider_id, str(cwd), node['perm']))
+                if row and run['tool'] == 'Codex' and provider_id != row[1]:
+                    job['forkedFrom'] = row[1]
                 self.update(job, provider=provider_id, turn=turn_id, model=model, effort=effort)
 
         last = 0
