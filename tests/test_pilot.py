@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import threading
 import unittest
 
-from pilot import runtimes
+from pilot import references, runtimes
 from pilot.coordination import context, delegation, materials
 from pilot.engine import Engine
 
@@ -182,7 +182,7 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(event['token'], 'request')
             self.assertNotIn('private text', str(event))
             return event['error']
-        self.assertIn('文件夹', check(self.path))
+        self.assertFalse(check(self.path))
         self.assertIn('找不到', check(doc))
         doc.write_bytes(b'\xff')
         self.assertIn('UTF-8', check(doc))
@@ -196,6 +196,45 @@ class PilotTests(unittest.TestCase):
         self.ask()
         self.assertEqual(self.finish()[0]['status'], 'failed')
         self.assertFalse(self.calls)
+
+    def test_directory_references_and_inline_files_share_one_prompt(self):
+        workspace = self.path / 'work'
+        workspace.mkdir()
+        repo = self.path / '源码 仓库'
+        repo.mkdir()
+        (repo / 'large.bin').write_bytes(b'\x00' * 200000)
+        (repo / 'nested.txt').write_text('do not inline', encoding='utf-8')
+        sub = workspace / 'docs'
+        sub.mkdir()
+        (sub / 'intro.md').write_text('inline reference', encoding='utf-8')
+        node = self.engine.board['flows'][0]['members'][0]
+        node.update(folder=str(workspace), docs=f'"{repo}"\ndocs\n{repo}/\ndocs/intro.md')
+        self.ask()
+        self.assertEqual(self.finish()[-1]['status'], 'done')
+        prompt = self.calls[-1][-1]
+        info = json.loads(prompt.split('\n\n')[1])
+        self.assertEqual(info['必读资料'], [
+            {'folder': str(repo.resolve()), 'access': '只读'},
+            {'folder': str(sub.resolve()), 'access': '只读'},
+            {'file': str(Path('docs') / 'intro.md'), 'text': 'inline reference'}])
+        self.assertNotIn('do not inline', prompt)
+        self.assertIn('查阅', prompt)
+        self.assertEqual(info['工作目录'], str(workspace.resolve()))
+        self.assertEqual(info['权限'], '只读')
+
+    def test_preexisting_folder_only_reference_in_both_tools(self):
+        folder = self.path / 'references'
+        folder.mkdir()
+        for node in self.engine.board['flows'][0]['members'][:2]:
+            node['docs'] = str(folder)
+            self.ask(node['id'])
+            self.assertEqual(self.finish()[-1]['status'], 'done')
+            self.assertIn(json.dumps(str(folder.resolve())), self.calls[-1][-1])
+        self.assertEqual([call[0] for call in self.calls], ['Codex', 'DeepSeek'])
+        folder.rmdir()
+        self.ask()
+        self.assertIn('找不到', self.finish()[-1]['error'])
+        self.assertEqual(len(self.calls), 2)
 
     def test_delete_flow_cleans_cross_flow_layouts_and_persists(self):
         saved = deepcopy(self.engine.board)
@@ -247,6 +286,35 @@ class PilotTests(unittest.TestCase):
         self.reply = lambda text: send('one')
         self.ask(auto=False)
         self.assertEqual(len(self.finish()), 1)
+
+
+class ReferenceTests(unittest.TestCase):
+    def test_browse_and_read_selected_tree_in_chunks(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            docs = root / '资料'
+            docs.mkdir()
+            (docs / 'guide.md').write_text('a' * 16000 + '第二段', encoding='utf-8')
+            roots = [str(root)]
+            self.assertEqual(references.read(roots, dict(folder=1, path='.'))['entries'], ['资料/'])
+            args = dict(folder=1, path='资料/guide.md', start=0)
+            part = references.read(roots, args)
+            self.assertEqual(len(part['text']), 16000)
+            args['start'] = part['next_start']
+            self.assertEqual(references.read(roots, args), dict(text='第二段', next_start=None))
+
+    def test_only_current_folders_and_text_are_available(self):
+        with TemporaryDirectory() as folder:
+            parent = Path(folder).resolve()
+            root = parent / 'selected'
+            root.mkdir()
+            (parent / 'elsewhere.txt').write_text('other')
+            (root / '.env').write_text('hidden')
+            (root / 'file.bin').write_bytes(b'\x00')
+            for path in ['../elsewhere.txt', str(parent / 'elsewhere.txt'), '.env', 'file.bin']:
+                self.assertFalse(references.result([str(root)], dict(folder=1, path=path))['success'])
+            self.assertFalse(references.result([], dict(folder=1, path='.'))['success'])
+            self.assertFalse(references.result([str(root)], dict(folder=0, path='.'))['success'])
 
 
 class ProtocolTests(unittest.TestCase):

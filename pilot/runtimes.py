@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 
+from . import references
+
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
@@ -53,25 +55,30 @@ class Peer:
             if item is None:
                 raise RuntimeError('运行时已退出，请检查工具路径、登录状态与版本')
             if 'method' in item and 'id' in item:
+                if item['method'] == 'item/tool/call' and item['params'].get('tool') == references.TOOL['name']:
+                    return item
                 raise RuntimeError('工具请求授权或人工输入，已停止，未批准 · ' + item['method'])
             return item
         raise InterruptedError('已停止')
 
-    def call(self, method, params, notify=False):
+    def send(self, data):
         if self.stop.is_set():
             raise InterruptedError('已停止')
+        self.proc.stdin.write((json.dumps(data) + '\n').encode())
+        self.proc.stdin.flush()
+
+    def call(self, method, params, notify=False):
         data = dict(jsonrpc='2.0', method=method, params=params)
         if not notify:
             self.serial += 1
             data['id'] = self.serial
-        self.proc.stdin.write((json.dumps(data) + '\n').encode())
-        self.proc.stdin.flush()
+        self.send(data)
         if notify:
             return
         deadline = time.monotonic() + 90
         while True:
             packet = self._next(deadline)
-            if packet.get('id') == self.serial:
+            if 'method' not in packet and packet.get('id') == self.serial:
                 if 'error' in packet:
                     raise RuntimeError(method + ' · ' + str(packet['error'].get('message'))[:500])
                 return packet['result']
@@ -102,15 +109,19 @@ class Peer:
         p.stdout.close()
 
 
-def codex(peer, cwd, mode, model, session, prompt, track, progress):
-    peer.call('initialize', {'clientInfo': {'name': 'agent_group_pilot',
-                                           'title': 'AgentGroupPilot', 'version': '0.1.0'}})
+def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=()):
+    init = {'clientInfo': {'name': 'agent_group_pilot', 'title': 'AgentGroupPilot', 'version': '0.1.0'}}
+    if roots:
+        init['capabilities'] = {'experimentalApi': True}
+    peer.call('initialize', init)
     peer.call('initialized', {}, notify=True)
     options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
     if model:
         options['model'] = model
     if session:
         options['threadId'] = session
+    elif roots:
+        options['dynamicTools'] = [references.TOOL]
     result = peer.call('thread/resume' if session else 'thread/start', options)
     expected = 'workspaceWrite' if mode == 'workspace-write' else 'readOnly'
     reported = (result.get('sandbox') or {}).get('type')
@@ -126,6 +137,12 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress):
     answer = partial = ''
     for packet in peer.events():
         method, data = packet.get('method'), packet.get('params') or {}
+        if method == 'item/tool/call':
+            if (data.get('threadId') != thread or data.get('turnId') != turn
+                    or data.get('tool') != references.TOOL['name'] or data.get('namespace')):
+                raise RuntimeError('资料读取请求与当前会话不符，已停止')
+            peer.send(dict(jsonrpc='2.0', id=packet['id'], result=references.result(roots, data['arguments'])))
+            continue
         if data.get('threadId') != thread:
             continue
         if method == 'turn/completed' and data['turn']['id'] == turn:
@@ -201,8 +218,8 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     peer = Peer(args, str(cwd), env, stop)
     completed = False
     try:
-        answer = (codex if is_codex else deepseek)(
-            peer, str(cwd), mode, model, session, prompt, track, progress)
+        params = (peer, str(cwd), mode, model, session, prompt, track, progress)
+        answer = codex(*params, roots=config.get('references', ())) if is_codex else deepseek(*params)
         if not answer or not answer.strip():
             raise RuntimeError('运行时没有返回最终文本，自动协作已停止')
         completed = True

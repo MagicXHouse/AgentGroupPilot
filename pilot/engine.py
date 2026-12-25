@@ -308,8 +308,10 @@ class Engine:
         if row and row[2:] != (str(cwd), node['perm']):
             raise ValueError('工作目录或权限已变，请先用「新会话接手」创建干净会话')
         filtered = [m for m in peers if m['id'] in permissions]
+        docs = materials(cwd, node['docs'])
+        config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d])
         prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
-                              job['text'], bool(permissions))
+                              job['text'], bool(permissions), docs)
 
         def track(provider_id, turn_id):
             with self.lock:
@@ -326,7 +328,7 @@ class Engine:
                 last = time.monotonic()
                 self.update(job, answer=text)
 
-        return self.runner(chain.board['settings'], run['tool'], cwd, writable,
+        return self.runner(config, run['tool'], cwd, writable,
                            row[1] if row else '', prompt, chain.stop, track, progress)
 
     def close(self):

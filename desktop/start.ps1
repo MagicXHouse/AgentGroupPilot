@@ -5,10 +5,10 @@ $data = if ($env:AGP_HOME) { $env:AGP_HOME } else { Join-Path $env:LOCALAPPDATA 
 $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
 & $python -c "import sys; sys.exit(sys.version_info < (3, 10))"
 if ($LASTEXITCODE) { throw 'Install Python 3.10 or newer and add python.exe to PATH.' }
-$src = Join-Path $PSScriptRoot 'Host.cs'
+$src = @((Join-Path $PSScriptRoot 'Host.cs'), (Join-Path $PSScriptRoot 'FolderPicker.cs'))
 $hasher = [Security.Cryptography.SHA256]::Create()
 try {
-    $digest = $hasher.ComputeHash([IO.File]::ReadAllBytes($src))
+    $digest = $hasher.ComputeHash([IO.File]::ReadAllBytes($src[0]) + [IO.File]::ReadAllBytes($src[1]))
     $hash = [BitConverter]::ToString($digest).Replace('-', '').Substring(0,12)
 } finally { $hasher.Dispose() }
 $bin = Join-Path $data "bin\$hash"

@@ -325,9 +325,30 @@ partial class Stage
         foreach (var p in panes.Values.Where(p => p.ready).ToArray())
             p.web.CoreWebView2.PostWebMessageAsJson(info);
     }
+    static string ReferencePath(Cmd cmd, string path)
+    {
+        if (String.IsNullOrWhiteSpace(path) || path.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            return null;
+        if (Path.IsPathRooted(path)) return path;
+        if (String.IsNullOrEmpty(cmd.folder)) return null;
+        return Path.Combine(cmd.folder, path);
+    }
     static void PickDocuments(Pane src, Cmd cmd)
     {
         if (src.IsDisposed) return;
+        var paths = (cmd.paths ?? new string[0]).Select(p => ReferencePath(cmd, p));
+        var last = paths.LastOrDefault(p => Directory.Exists(p) || File.Exists(p));
+        var initial = last == null ? cmd.folder :
+                      Directory.Exists(last) && cmd.op == "documents" ? last : Path.GetDirectoryName(last);
+        initial = Directory.Exists(initial) ? Path.GetFullPath(initial) : null;
+        if (cmd.op == "documentFolders")
+        {
+            var folders = FolderPicker.Select(src.Handle, initial);
+            if (folders.Length > 0 && !src.IsDisposed)
+                src.web.CoreWebView2.PostWebMessageAsJson(json.Serialize(
+                    new { kind = "documents", token = cmd.token, paths = folders }));
+            return;
+        }
         using (var picker = new OpenFileDialog())
         {
             picker.Title = "选择必读文件（按 Ctrl 或 Shift 可多选）";
@@ -335,27 +356,10 @@ partial class Stage
             picker.CheckFileExists = true;
             picker.RestoreDirectory = true;
             picker.Filter = "所有文件 (*.*)|*.*|常用文本文件|*.md;*.txt;*.rst;*.json;*.yaml;*.yml;*.csv;*.log";
-            // Resolve pasted relative paths against this member's folder, never the host's cwd.
-            var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var path in cmd.paths ?? new string[0])
-            {
-                if (path.IndexOfAny(Path.GetInvalidPathChars()) >= 0) continue;
-                if (Path.IsPathRooted(path))
-                    paths[path] = path;
-                else if (Directory.Exists(cmd.folder))
-                    paths[path] = Path.Combine(cmd.folder, path);
-            }
-            var folderHint = paths.Keys.FirstOrDefault(key => Directory.Exists(paths[key]));
-            var lastFile = paths.Values.LastOrDefault(File.Exists);
-            if (folderHint != null)
-                picker.InitialDirectory = Path.GetFullPath(paths[folderHint]);
-            else if (lastFile != null)
-                picker.InitialDirectory = Path.GetDirectoryName(lastFile);
-            else if (Directory.Exists(cmd.folder))
-                picker.InitialDirectory = cmd.folder;
+            if (initial != null) picker.InitialDirectory = initial;
             if (picker.ShowDialog(src) == DialogResult.OK && !src.IsDisposed)
                 src.web.CoreWebView2.PostWebMessageAsJson(json.Serialize(
-                    new { kind = "documents", token = cmd.token, paths = picker.FileNames, replace = folderHint }));
+                    new { kind = "documents", token = cmd.token, paths = picker.FileNames }));
         }
     }
     static void HandleCmd(Pane src, Cmd cmd)
@@ -374,7 +378,13 @@ partial class Stage
                         json.Serialize(new { kind = "folder", path = picker.SelectedPath }));
             }
             break;
+        case "describeDocs":
+            var folders = (cmd.paths ?? new string[0]).Where(p => Directory.Exists(ReferencePath(cmd, p))).ToArray();
+            src.web.CoreWebView2.PostWebMessageAsJson(json.Serialize(
+                new { kind = "docTypes", token = cmd.token, folders = folders }));
+            break;
         case "documents":
+        case "documentFolders":
             // Start the modal dialog after WebView2's message callback returns.
             src.BeginInvoke(new Action(() =>
             {

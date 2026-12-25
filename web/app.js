@@ -932,7 +932,10 @@ function documentPaths(text = '') {
   const paths = new Map()
   for (const line of text.split(/\r?\n/)) {
     const name = line.trim().replace(/^"(.*)"$/, '$1')
-    const key = name.replaceAll('/', '\\').toLowerCase()
+    const key = name
+      .replaceAll('/', '\\')
+      .replace(/([^:\\])\\+$/, '$1')
+      .toLowerCase()
     if (name && !paths.has(key)) paths.set(key, name)
   }
   return [...paths.values()]
@@ -940,7 +943,7 @@ function documentPaths(text = '') {
 function docSummary(text) {
   const files = documentPaths(text)
   if (!files.length) return '<span>未设置必读资料</span>'
-  const label = files.length === 1 ? files[0] : files.length + ' 份必读资料'
+  const label = files.length === 1 ? files[0] : files.length + ' 项必读资料'
   return `<span class="ellipsis grow" title="${esc(files.join('\n'))}">${esc(label)}</span>`
 }
 function updateDocuments() {
@@ -956,13 +959,16 @@ function updateDocuments() {
   if (!list.hidden) {
     list.innerHTML = paths
       .map((p, i) => {
-        const start = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1
-        const filename = p.slice(start) || p
-        return `<div class="row" title="${esc(p)}">${icon('note', 15)}
-        <strong class="ellipsis">${esc(filename)}</strong><small class="ellipsis grow">${esc(p.slice(0, start))}</small>
+        const path = p.replace(/[\\/]+$/, '')
+        const start = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1
+        const filename = path.slice(start) || p
+        return `<div class="row" title="${esc(p)}"><span class="doc-type">${icon('note', 15)}</span>
+        <strong class="ellipsis">${esc(filename)}</strong><small class="ellipsis grow">${esc(path.slice(0, start))}</small>
         ${ib('removeDoc', 'close', '移除 ' + filename, i)}</div>`
       })
       .join('')
+    list.dataset.request = uid()
+    post('describeDocs', { paths, folder: $('[name=folder]').value.trim(), token: list.dataset.request })
   }
   $('#docs-count').textContent = count ? count + ' 条路径' : ''
   $('[data-act=clearDocs]', overlay).hidden = !count
@@ -984,12 +990,12 @@ function configure(n = null) {
  <div class="two">${field('工作目录', 'folder', n?.folder ?? '', 0, '留空使用独立空目录')}${select('目录权限', 'perm', n?.perm || '只读', ['只读', '允许写入'])}</div>
  <div class="row">${btn('directory', icon('folder', 14) + '选择目录', 'button compact')}<small>使用工具自身的权限模式。更换目录或权限后需开新会话。</small></div>
  <div class="field">
-  <div class="spread"><label for="docs">必读资料 <small id="docs-count"></small></label>
-   <div class="row gap4">${btn('editDocs', '编辑路径', 'textlink compact')}${btn('clearDocs', '清空', 'ghost compact')}${btn('documents', icon('folder', 14) + '选择文件', 'button compact')}</div>
+  <div class="spread doc-actions"><label for="docs">必读资料 <small id="docs-count"></small></label>
+   <div class="row gap4">${btn('editDocs', '编辑路径', 'textlink compact')}${btn('clearDocs', '清空', 'ghost compact')}${btn('documents', icon('note', 14) + '选择文件', 'button compact')}${btn('documentFolders', icon('folder', 14) + '选择文件夹', 'minor compact')}</div>
   </div>
   <div id="docs-list"></div>
-  <textarea rows="2" id="docs" name="docs" placeholder="可多选，也可每行粘贴一个文件路径">${esc(n?.docs || '')}</textarea>
-  <small>可跨目录多选。每轮将文件内容发给模型，限 UTF-8 文本，合计 96 KB。工作目录权限不变。</small>
+  <textarea rows="2" id="docs" name="docs" placeholder="可多选文件或文件夹，也可每行粘贴一条路径">${esc(n?.docs || '')}</textarea>
+  <small>AI 可按需读取所选文件夹及子目录中的资料。单独选择的文件随消息发送，限 UTF-8 文本，合计 96 KB。</small>
   <div id="docs-error" class="err" role="alert"></div>
  </div>
  <div class="field">允许主动联系<div id="all" class="fine">工头可联系当前工作流的所有 AI。</div>
@@ -1237,9 +1243,10 @@ function action(el) {
     case 'directory':
       post('folder')
       break
+    case 'documentFolders':
     case 'documents': {
       const input = $('#docs')
-      post('documents', {
+      post(a, {
         paths: documentPaths(input.value),
         folder: $('[name=folder]').value.trim(),
         token: input.dataset.picker,
@@ -1764,10 +1771,21 @@ function sync(event) {
         updateDocuments()
       }
       return
+    case 'docTypes': {
+      const list = $('#docs-list')
+      if (!list || list.dataset.request !== packet.token) return
+      for (const row of $$('.row', list)) {
+        if (!packet.folders.includes(row.title)) continue
+        row.classList.add('doc-folder')
+        $('.doc-type', row).innerHTML = icon('folder', 15)
+        $('.doc-type', row).title = '只读参考文件夹'
+      }
+      return
+    }
     case 'documents': {
       const input = $('#docs')
       if (!input || packet.token !== input.dataset.picker) return
-      const old = documentPaths(input.value).filter((p) => p !== packet.replace)
+      const old = documentPaths(input.value)
       input.value = documentPaths([...old, ...packet.paths].join('\n')).join('\n')
       input.dataset.edit = 'false'
       updateDocuments()

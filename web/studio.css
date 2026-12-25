@@ -1214,6 +1214,17 @@ small,
   margin-left: 6px;
   font-weight: 400;
 }
+.doc-actions,
+.doc-actions .row {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.doc-actions .compact {
+  padding-inline: 7px;
+}
+.doc-folder .doc-type {
+  color: #aa6900;
+}
 #docs-error:empty,
 .field [hidden] {
   display: none;
