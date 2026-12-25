@@ -1194,6 +1194,56 @@ small,
   display: block;
   margin-top: 2px;
 }
+.opt.remove-flow {
+  color: #b4303d;
+}
+.opt.remove-flow:hover {
+  background: #fff1f1;
+}
+.danger {
+  background: #bd3340;
+  color: white;
+  padding: 8px 15px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.danger:hover {
+  background: #a02430;
+}
+#docs-count {
+  margin-left: 6px;
+  font-weight: 400;
+}
+#docs-error:empty,
+.field [hidden] {
+  display: none;
+}
+#docs-list {
+  border: 1px solid #d8deea;
+  border-radius: 8px;
+  max-height: 120px;
+  overflow: auto;
+}
+#docs-list .row {
+  padding: 3px 6px 3px 11px;
+  color: var(--sub);
+}
+#docs-list .row + .row {
+  border-top: 1px solid var(--border);
+}
+#docs-list strong {
+  color: var(--ink);
+  max-width: 55%;
+}
+#docs-list .ico:hover {
+  color: #b4303d;
+  background: #fff1f1;
+}
+.field #docs {
+  white-space: pre;
+  overflow: auto;
+  font-size: 13px;
+}
 .modal {
   width: 520px;
   display: flex;

@@ -17,7 +17,7 @@ def board():
         return dict(id=key, name=key, lead=lead, share=lead, job='Review', to=[],
                     folder='', perm='只读', docs='', runs={
                         k: [dict(sid=key + k, tool='Codex' if lead else 'DeepSeek')] for k in scopes})
-    return dict(settings={}, flows=[dict(key='f', name='Team', goal='Discuss',
+    return dict(work='f', windows={}, presets=[], settings={}, flows=[dict(key='f', name='Team', goal='Discuss',
                                          tasks=[dict(id=k, name=k, no=k, goal='Compare') for k in 'ab'],
                                          members=[member('boss', True), member('one'), member('two')])])
 
@@ -120,6 +120,10 @@ class PilotTests(unittest.TestCase):
         self.assertTrue(entered.wait(1))
         with self.assertRaises(ValueError):
             self.ask(task='b')
+        self.engine.handle(dict(window='main', cmd='deleteFlow', rev=1, flow='f'))
+        self.assertEqual(self.events[-1]['kind'], 'reset')
+        self.assertIn('正在工作', self.events[-1]['message'])
+        self.assertEqual(self.engine.rev, 1)
         other = deepcopy(self.engine.board)
         other['flows'][0]['members'][0]['to'] = ['one']
         self.engine.handle(dict(window='main', cmd='save', rev=1, board=other))
@@ -154,17 +158,86 @@ class PilotTests(unittest.TestCase):
         root = self.path / 'work'
         root.mkdir()
         (root / 'spec.txt').write_text('hello', encoding='utf-8')
-        (self.path / 'outside.txt').write_text('outside')
-        with self.assertRaises(ValueError):
-            materials(root, '../outside.txt')
+        external = self.path / '外部 规范.txt'
+        external.write_text('outside', encoding='utf-8-sig')
         node = self.engine.board['flows'][0]['members'][0]
-        node.update(folder=str(root), docs='spec.txt')
+        node.update(folder=str(root), docs=f'spec.txt\n"{external}"\n../{external.name}')
         node['runs']['*'].append(dict(sid='replacement', tool='DeepSeek', note='handoff'))
         self.ask()
         self.finish()
         self.assertIn('handoff', self.calls[-1][-1])
         self.assertIn('hello', self.calls[-1][-1])
+        self.assertEqual(self.calls[-1][-1].count('outside'), 1)
+        self.assertEqual(self.engine.db.execute('SELECT cwd,perm FROM sessions').fetchone(),
+                         (str(root.resolve()), '只读'))
         self.assertEqual(self.calls[-1][:2], ('DeepSeek', ''))
+
+    def test_check_docs_is_local_and_matches_send(self):
+        doc = self.path / 'guide.md'
+        def check(path):
+            self.engine.handle(dict(cmd='checkDocs', window='main', folder='', node='boss',
+                                    docs=str(path), token='request'))
+            event = self.events[-1]
+            self.assertEqual(event['kind'], 'docsChecked')
+            self.assertEqual(event['token'], 'request')
+            self.assertNotIn('private text', str(event))
+            return event['error']
+        self.assertIn('文件夹', check(self.path))
+        self.assertIn('找不到', check(doc))
+        doc.write_bytes(b'\xff')
+        self.assertIn('UTF-8', check(doc))
+        doc.write_bytes(b'a' * 96001)
+        self.assertIn('96 KB', check(doc))
+        doc.write_text('private text', encoding='utf-8')
+        self.assertFalse(check(doc))
+        self.assertFalse(self.calls)
+        self.engine.board['flows'][0]['members'][0]['docs'] = str(doc)
+        doc.unlink()
+        self.ask()
+        self.assertEqual(self.finish()[0]['status'], 'failed')
+        self.assertFalse(self.calls)
+
+    def test_delete_flow_cleans_cross_flow_layouts_and_persists(self):
+        saved = deepcopy(self.engine.board)
+        saved['flows'].append(dict(key='other', members=[], tasks=[]))
+        saved['windows'] = {'dead': {'flow': 'f'}, 'live': {'flow': 'other'}}
+        layout = dict(flow='other', wins=deepcopy(saved['windows']),
+                      rows=[dict(id=k) for k in ['main', 'live', 'dead']])
+        saved.update(last=deepcopy(layout), presets=[layout, dict(flow='f')])
+        self.engine.handle(dict(window='main', cmd='save', rev=1, board=saved))
+        self.ask()
+        self.finish()
+        self.engine.update(dict(id='kept', flow='other', sid='different', status='done'))
+        self.engine.jobs['kept'] = dict(id='kept', flow='other', sid='different', status='done')
+        file = self.path / 'workspaces' / 'boss' / 'work.txt'
+        file.write_text('preserved')
+        for window, rev in [('w', 2), ('main', 1)]:
+            self.engine.handle(dict(window=window, cmd='deleteFlow', rev=rev, flow='f'))
+            self.assertEqual(self.events[-1]['kind'], 'reset')
+            self.assertEqual(self.engine.rev, 2)
+        self.engine.handle(dict(window='main', cmd='deleteFlow', rev=2, flow='f'))
+        self.assertEqual(self.events[-1]['closed'], ['dead'])
+        self.assertEqual(file.read_text(), 'preserved')
+        reopened = Engine(self.path, self.events.append, self.run_cli)
+        self.addCleanup(reopened.close)
+        state = reopened.board
+        self.assertEqual(state['work'], 'other')
+        self.assertEqual(set(state['windows']), {'live'})
+        self.assertEqual(len(state['presets']), 1)
+        for item in [state['last'], *state['presets']]:
+            self.assertEqual(set(item['wins']), {'live'})
+            self.assertEqual([r['id'] for r in item['rows']], ['main', 'live'])
+        self.assertEqual(set(reopened.jobs), {'kept'})
+        self.assertFalse(reopened.db.execute('SELECT * FROM sessions').fetchall())
+
+    def test_last_flow_deleted_only_by_explicit_command(self):
+        cleared = {**board(), 'work': None, 'flows': []}
+        self.engine.handle(dict(window='main', cmd='save', rev=1, board=cleared))
+        self.assertEqual(self.events[-1]['kind'], 'reset')
+        self.engine.handle(dict(window='main', cmd='deleteFlow', rev=1, flow='f'))
+        self.assertEqual(self.engine.board, cleared)
+        self.engine.handle(dict(window='main', cmd='save', rev=2, board=board()))
+        self.assertEqual(self.engine.board, board())
 
     def test_explicit_control_only(self):
         self.assertEqual(delegation('example\n' + send('one'), {'one'}), [])

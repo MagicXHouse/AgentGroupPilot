@@ -16,6 +16,7 @@ Object.assign(paths, {
   flag: 'M5 22V3m0 1h14l-3 5 3 5H5',
   note: 'M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3',
   more: 'M5 12h.1m6.9 0h.1m6.9 0h.1',
+  trash: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
 })
 const $ = (s, p = document) => p.querySelector(s),
   $$ = (s, p = document) => [...p.querySelectorAll(s)]
@@ -298,12 +299,12 @@ function inspector(n) {
  ${kv('上下文', n.share ? '跨任务共用' : '每个任务独立')}${kv('对话轮数', r.rounds + ' 轮')}
  <div class="kv"><span>窗口模式</span>${pos ? btn('pin', icon(w.follow ? 'follow' : 'pin', 13) + (w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'textlink compact', pos.id) : '<strong>默认固定</strong>'}</div>
  ${btn('handoff', icon('swap', 16) + '新会话接手', 'wide button', n.id)}</div>
- <div><div class="sectiontitle"><strong>${j ? '最新进展' : '当前目标'}</strong></div><div class="bodycopy fine remark">${esc(updates)}</div></div>
+ <div><div class="sectiontitle"><strong>${j ? '最新进展' : r.note ? '交接摘要' : '当前任务目标'}</strong>${btn('edittask', '编辑任务', 'textlink')}</div><div class="bodycopy fine remark">${esc(updates)}</div></div>
  <div class="rule"></div>
  <div><div class="sectiontitle"><strong>允许主动联系</strong><span class="mut">${n.lead ? '全部成员' : people.length + ' 位成员'}</span></div>
  <div class="people">${people.map((p) => btn('select', `<span style="color:${colors(p)[0]}">${icon(colors(p)[3], 13)}</span>${esc(p.name)}`, 'circlelink', p.id)).join('') || '<small>仅可回复已有请求</small>'}</div></div>
  <div><div class="sectiontitle"><strong>工作资料</strong>${btn('config', '编辑', 'textlink', n.id)}</div><div class="row fine" style="gap:7px">${icon('folder', 15)}${narrowTitle(n.folder || '未指定目录', 'grow')}<span class="tag">${esc(n.perm)}</span></div>
- <div class="row fine" style="gap:7px;margin-top:9px">${icon('note', 15)}${narrowTitle(n.docs || '未设置必读资料', 'grow')}</div></div>
+ <div class="row fine" style="gap:7px;margin-top:9px">${icon('note', 15)}${docSummary(n.docs)}</div></div>
  </aside>`
 }
 function logs() {
@@ -528,6 +529,12 @@ function chat() {
 function render() {
   if (!store) return
   if (home) {
+    if (!store.flows.length) {
+      root.innerHTML = `<div class="welcome">${mark}<h2>新建一个工作流</h2>
+        <p class="fine">先写下目标，再添加一起工作的 AI。</p>
+        <div class="row">${btn('newflow', icon('plus', 16) + '新建工作流', 'primary')}${btn('runtime', '运行设置')}</div></div>`
+      return
+    }
     const y = $('.rail')?.scrollTop || 0,
       top = $('.info')?.scrollTop || 0
     canvas()
@@ -921,9 +928,52 @@ function finishPair() {
   post('place', { id: p.b, slots: [{ id: p.b, screen: p.screen, r: p.whole }] })
   post('close', { id: p.a })
 }
+function documentPaths(text = '') {
+  const paths = new Map()
+  for (const line of text.split(/\r?\n/)) {
+    const name = line.trim().replace(/^"(.*)"$/, '$1')
+    const key = name.replaceAll('/', '\\').toLowerCase()
+    if (name && !paths.has(key)) paths.set(key, name)
+  }
+  return [...paths.values()]
+}
+function docSummary(text) {
+  const files = documentPaths(text)
+  if (!files.length) return '<span>未设置必读资料</span>'
+  const label = files.length === 1 ? files[0] : files.length + ' 份必读资料'
+  return `<span class="ellipsis grow" title="${esc(files.join('\n'))}">${esc(label)}</span>`
+}
+function updateDocuments() {
+  const input = $('[name=docs]', overlay)
+  const paths = documentPaths(input.value)
+  const count = paths.length
+  const list = $('#docs-list')
+  const edit = $('[data-act=editDocs]', overlay)
+  input.hidden = count > 0 && input.dataset.edit !== 'true'
+  list.hidden = !input.hidden
+  edit.hidden = !count
+  edit.textContent = input.hidden ? '编辑路径' : '查看列表'
+  if (!list.hidden) {
+    list.innerHTML = paths
+      .map((p, i) => {
+        const start = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1
+        const filename = p.slice(start) || p
+        return `<div class="row" title="${esc(p)}">${icon('note', 15)}
+        <strong class="ellipsis">${esc(filename)}</strong><small class="ellipsis grow">${esc(p.slice(0, start))}</small>
+        ${ib('removeDoc', 'close', '移除 ' + filename, i)}</div>`
+      })
+      .join('')
+  }
+  $('#docs-count').textContent = count ? count + ' 条路径' : ''
+  $('[data-act=clearDocs]', overlay).hidden = !count
+  $('#docs-error').textContent = ''
+  delete input.dataset.check
+  $('[data-act=confirm]', overlay).disabled = false
+}
 function configure(n = null) {
   const f = flow(),
     lead = n ? n.lead : !f.members.length
+  const nodeId = n?.id || uid()
   const tool = n ? current(n).tool : 'Codex'
   form(
     n ? '节点配置 · ' + n.name : '新建 AI 成员',
@@ -933,7 +983,15 @@ function configure(n = null) {
  ${field('工作定位', 'job', n?.job || '', 2, '职责、交付内容和停止条件')}
  <div class="two">${field('工作目录', 'folder', n?.folder ?? '', 0, '留空使用独立空目录')}${select('目录权限', 'perm', n?.perm || '只读', ['只读', '允许写入'])}</div>
  <div class="row">${btn('directory', icon('folder', 14) + '选择目录', 'button compact')}<small>使用工具自身的权限模式。更换目录或权限后需开新会话。</small></div>
- ${field('必读资料 · 发送给模型', 'docs', n?.docs || '', 2, '工作目录内的 UTF-8 文本，每行一条路径，合计不超过 96 KB')}
+ <div class="field">
+  <div class="spread"><label for="docs">必读资料 <small id="docs-count"></small></label>
+   <div class="row gap4">${btn('editDocs', '编辑路径', 'textlink compact')}${btn('clearDocs', '清空', 'ghost compact')}${btn('documents', icon('folder', 14) + '选择文件', 'button compact')}</div>
+  </div>
+  <div id="docs-list"></div>
+  <textarea rows="2" id="docs" name="docs" placeholder="可多选，也可每行粘贴一个文件路径">${esc(n?.docs || '')}</textarea>
+  <small>可跨目录多选。每轮将文件内容发给模型，限 UTF-8 文本，合计 96 KB。工作目录权限不变。</small>
+  <div id="docs-error" class="err" role="alert"></div>
+ </div>
  <div class="field">允许主动联系<div id="all" class="fine">工头可联系当前工作流的所有 AI。</div>
  <div class="checks">${
    f.members
@@ -964,7 +1022,7 @@ function configure(n = null) {
       } else {
         const next = {
           ...rec,
-          id: uid(),
+          id: nodeId,
           runs: {},
           color: ['qa', 'lean', 'dev', 'check'][team.members.length % 4],
         }
@@ -981,6 +1039,15 @@ function configure(n = null) {
       save()
     },
   )
+  const input = $('#docs')
+  input.dataset.node = nodeId
+  input.dataset.picker = uid()
+  input.oninput = () => {
+    input.dataset.edit = 'true'
+    updateDocuments()
+  }
+  $('[name=folder]').oninput = updateDocuments
+  updateDocuments()
   const role = $('[name=role]')
   function change() {
     const all = role.value === '工头'
@@ -992,6 +1059,22 @@ function configure(n = null) {
     change()
   }
   change()
+}
+function confirmDelete(f) {
+  const jobs = records.filter((j) => j.flow === f.key)
+  if (jobs.some(busy)) {
+    dialog('暂时无法删除', '这个工作流还有成员正在工作，请先停止协作或等它完成。', btn('close', '知道了'))
+    return
+  }
+  dialog(
+    '删除工作流',
+    `<div class="bodycopy">确定删除「<strong>${esc(f.name)}</strong>」吗？</div>
+     <div class="box">${kv('任务', f.tasks.length)}${kv('AI 成员', f.members.length)}${kv('本地对话记录', jobs.length)}</div>
+     <p class="bodycopy">将关闭相关窗口，并删除这个工作流的任务、成员、布局和本地记录。删除后无法恢复。</p>
+     <p class="fine">保留磁盘上的文件和工具自身保存的会话。</p>`,
+    btn('close', '取消', 'ghost') + btn('confirmDelete', '确认删除', 'danger', f.key),
+  )
+  $('[data-act=close]', $('.mfoot', overlay)).focus()
 }
 function editGroup(type, create) {
   const group = type === 'flow',
@@ -1144,7 +1227,7 @@ function action(el) {
   const a = el.dataset.act,
     k = el.dataset.k || '',
     f = flow(),
-    n = person(k),
+    n = f && person(k),
     ctx = home ? null : resolve(id)
   const [l, m] = k.split(':')
   switch (a) {
@@ -1153,6 +1236,34 @@ function action(el) {
       break
     case 'directory':
       post('folder')
+      break
+    case 'documents': {
+      const input = $('#docs')
+      post('documents', {
+        paths: documentPaths(input.value),
+        folder: $('[name=folder]').value.trim(),
+        token: input.dataset.picker,
+      })
+      break
+    }
+    case 'removeDoc': {
+      const input = $('#docs')
+      const paths = documentPaths(input.value)
+      paths.splice(Number(k), 1)
+      input.value = paths.join('\n')
+      updateDocuments()
+      break
+    }
+    case 'editDocs': {
+      const input = $('#docs')
+      input.dataset.edit = String(input.hidden)
+      updateDocuments()
+      if (!input.hidden) input.focus()
+      break
+    }
+    case 'clearDocs':
+      $('#docs').value = ''
+      updateDocuments()
       break
     case 'runtime':
       runtimes()
@@ -1195,9 +1306,24 @@ function action(el) {
       dismissModal()
       render()
       break
-    case 'confirm':
-      if (sheet) sheet(readInputs())
+    case 'confirm': {
+      if (!sheet) return
+      const values = readInputs()
+      const input = $('#docs')
+      if (!input || !values.docs) {
+        sheet(values)
+        break
+      }
+      input.dataset.check = uid()
+      el.disabled = true
+      command('checkDocs', {
+        docs: documentPaths(values.docs).join('\n'),
+        folder: values.folder,
+        node: input.dataset.node,
+        token: input.dataset.check,
+      })
       break
+    }
     case 'flows':
       menu(
         el,
@@ -1216,8 +1342,17 @@ function action(el) {
             .join('') +
           '<div class="rule"></div>' +
           opt('editflow', '编辑工作流目标', '', '', false, 'pen') +
-          opt('newflow', '新建工作流', '', '', false, 'plus'),
+          opt('newflow', '新建工作流', '', '', false, 'plus') +
+          '<div class="rule"></div>' +
+          btn('deleteFlow', icon('trash', 16) + '删除当前工作流…', 'opt remove-flow'),
       )
+      break
+    case 'deleteFlow':
+      confirmDelete(f)
+      break
+    case 'confirmDelete':
+      el.disabled = true
+      command('deleteFlow', { flow: k, rev: revision })
       break
     case 'work':
       store.work = k
@@ -1590,6 +1725,23 @@ function sync(event) {
         persist()
       }
       break
+    case 'flowDeleted':
+      records = records.filter((j) => j.flow !== packet.flow)
+      store = packet.board
+      revision = packet.rev
+      if (!home && packet.closed.includes(id)) {
+        root.inert = true
+        return
+      }
+      if (home) {
+        dismissModal()
+        editing = false
+        connect = ''
+        layout = drag = null
+        for (const wid of packet.closed) if (slot(wid)) post('close', { id: wid })
+        msg('工作流已删除')
+      }
+      break
     case 'board':
       if (packet.rev <= revision && store) return
       if (view !== 'none') {
@@ -1607,8 +1759,34 @@ function sync(event) {
       msg(packet.message)
       break
     case 'folder':
-      if ($('[name=folder]')) $('[name=folder]').value = packet.path
+      if ($('[name=folder]')) {
+        $('[name=folder]').value = packet.path
+        updateDocuments()
+      }
       return
+    case 'documents': {
+      const input = $('#docs')
+      if (!input || packet.token !== input.dataset.picker) return
+      const old = documentPaths(input.value).filter((p) => p !== packet.replace)
+      input.value = documentPaths([...old, ...packet.paths].join('\n')).join('\n')
+      input.dataset.edit = 'false'
+      updateDocuments()
+      $('#docs-list').scrollTop = $('#docs-list').scrollHeight
+      return
+    }
+    case 'docsChecked': {
+      const input = $('#docs')
+      if (!input || input.dataset.check !== packet.token || !sheet) return
+      delete input.dataset.check
+      $('[data-act=confirm]', overlay).disabled = false
+      if (packet.error) {
+        $('#docs-error').textContent = packet.error
+        $('#docs-error').scrollIntoView({ block: 'nearest' })
+      } else {
+        sheet({ ...readInputs(), docs: documentPaths(input.value).join('\n') })
+      }
+      return
+    }
     case 'job': {
       const i = records.findIndex((j) => j.id === packet.job.id)
       if (i < 0) records.push(packet.job)

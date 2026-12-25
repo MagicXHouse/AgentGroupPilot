@@ -1,5 +1,6 @@
 """SQLite is the source of truth. One reservation covers an entire conversation branch."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import json
 from pathlib import Path
 import sqlite3
@@ -8,7 +9,7 @@ import time
 import uuid
 
 from . import runtimes
-from .coordination import build_prompt, context, delegation, workspace
+from .coordination import build_prompt, context, delegation, materials, workspace
 
 ACTIVE = ('running', 'waiting', 'stopping')
 BUDGET = 12
@@ -63,13 +64,30 @@ class Engine:
 
     def handle(self, request):
         source, cmd = request['window'], request['cmd']
+        if cmd == 'checkDocs':
+            error = ''
+            try:
+                folder = request['folder']
+                cwd = Path(folder) if folder else self.directory / 'workspaces' / request['node']
+                if folder and (not cwd.is_absolute() or not cwd.is_dir()):
+                    raise ValueError('请填写有效的工作目录绝对路径，或留空')
+                materials(cwd.resolve(), request['docs'])
+            except (OSError, ValueError, RuntimeError) as exc:
+                error = str(exc)
+            self.emit(dict(kind='docsChecked', target=source, token=request['token'], error=error))
+            return
         with self.lock:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev,
                                jobs=list(self.jobs.values()), defaults=runtimes.detect()))
-            elif cmd == 'save':
+            elif cmd in ('save', 'deleteFlow'):
                 try:
-                    self._store(request['board'], request['rev'])
+                    if cmd == 'deleteFlow':
+                        if source != 'main':
+                            raise ValueError('请在主画布删除工作流')
+                        self._delete_flow(request['flow'], request['rev'])
+                    else:
+                        self._store(request['board'], request['rev'])
                 except Exception as exc:
                     self.emit(dict(kind='reset', target=source, board=self.board, rev=self.rev,
                                    message=str(exc)))
@@ -85,9 +103,58 @@ class Engine:
                     raise ValueError('配置有变化，请核对后再发送')
                 self.start(request, source)
 
+    def _delete_flow(self, key, rev):
+        if rev != self.rev or self.board['work'] != key:
+            raise ValueError('当前工作流有变化，请核对后再删除')
+        if any(chain.flow == key for chain in self.active.values()):
+            raise ValueError('此工作流还有成员正在工作，请先停止协作或等它完成')
+        board = deepcopy(self.board)
+        target = next((f for f in board['flows'] if f['key'] == key), None)
+        if target is None:
+            raise ValueError('找不到要删除的工作流')
+        board['flows'].remove(target)
+        board['work'] = board['flows'][0]['key'] if board['flows'] else None
+
+        def prune(windows):
+            removed = [wid for wid, binding in windows.items() if binding['flow'] == key]
+            for wid in removed:
+                del windows[wid]
+            return removed
+
+        closed = prune(board['windows'])
+        board['presets'] = [p for p in board['presets'] if p['flow'] != key]
+        layouts = board['presets'].copy()
+        if 'last' in board:
+            if board['last']['flow'] == key:
+                del board['last']
+            else:
+                layouts.append(board['last'])
+        for layout in layouts:
+            # A layout saved in another workflow may also include these panes.
+            removed = prune(layout['wins'])
+            layout['rows'] = [r for r in layout['rows'] if r['id'] not in removed]
+
+        ids = [j['id'] for j in self.jobs.values() if j['flow'] == key]
+        sessions = {r['sid'] for node in target['members']
+                    for runs in node['runs'].values() for r in runs}
+        sessions.update(self.jobs[jid]['sid'] for jid in ids)
+        # Never touch files or provider-side threads. Publish only after commit.
+        with self.db:
+            self.db.executemany('DELETE FROM jobs WHERE id=?', ((i,) for i in ids))
+            self.db.executemany('DELETE FROM sessions WHERE sid=?', ((s,) for s in sessions))
+            self.db.execute('UPDATE board SET rev=?, value=?',
+                            (rev + 1, json.dumps(board, ensure_ascii=False)))
+        for jid in ids:
+            del self.jobs[jid]
+        self.rev, self.board = rev + 1, board
+        self.emit(dict(kind='flowDeleted', flow=key, closed=closed, board=board, rev=self.rev))
+
     def _store(self, board, rev):
         if rev != self.rev:
             raise ValueError('其他窗口刚保存了修改，本窗已同步，请重试')
+        if self.board and not {f['key'] for f in self.board['flows']}.issubset(
+                f['key'] for f in board['flows']):
+            raise ValueError('请使用「删除当前工作流」并确认删除')
         for chain in self.active.values():
             # Window positions, task selection and unrelated tasks remain editable.
             for sid, owner in self.busy.items():

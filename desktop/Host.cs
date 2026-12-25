@@ -152,6 +152,9 @@ partial class Stage
         public string op { get; set; }
         public string id { get; set; }
         public string caption { get; set; }
+        public string[] paths { get; set; }
+        public string folder { get; set; }
+        public string token { get; set; }
         public bool busy { get; set; }
         public Slot[] slots { get; set; }
     }
@@ -322,6 +325,39 @@ partial class Stage
         foreach (var p in panes.Values.Where(p => p.ready).ToArray())
             p.web.CoreWebView2.PostWebMessageAsJson(info);
     }
+    static void PickDocuments(Pane src, Cmd cmd)
+    {
+        if (src.IsDisposed) return;
+        using (var picker = new OpenFileDialog())
+        {
+            picker.Title = "选择必读文件（按 Ctrl 或 Shift 可多选）";
+            picker.Multiselect = true;
+            picker.CheckFileExists = true;
+            picker.RestoreDirectory = true;
+            picker.Filter = "所有文件 (*.*)|*.*|常用文本文件|*.md;*.txt;*.rst;*.json;*.yaml;*.yml;*.csv;*.log";
+            // Resolve pasted relative paths against this member's folder, never the host's cwd.
+            var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in cmd.paths ?? new string[0])
+            {
+                if (path.IndexOfAny(Path.GetInvalidPathChars()) >= 0) continue;
+                if (Path.IsPathRooted(path))
+                    paths[path] = path;
+                else if (Directory.Exists(cmd.folder))
+                    paths[path] = Path.Combine(cmd.folder, path);
+            }
+            var folderHint = paths.Keys.FirstOrDefault(key => Directory.Exists(paths[key]));
+            var lastFile = paths.Values.LastOrDefault(File.Exists);
+            if (folderHint != null)
+                picker.InitialDirectory = Path.GetFullPath(paths[folderHint]);
+            else if (lastFile != null)
+                picker.InitialDirectory = Path.GetDirectoryName(lastFile);
+            else if (Directory.Exists(cmd.folder))
+                picker.InitialDirectory = cmd.folder;
+            if (picker.ShowDialog(src) == DialogResult.OK && !src.IsDisposed)
+                src.web.CoreWebView2.PostWebMessageAsJson(json.Serialize(
+                    new { kind = "documents", token = cmd.token, paths = picker.FileNames, replace = folderHint }));
+        }
+    }
     static void HandleCmd(Pane src, Cmd cmd)
     {
         switch (cmd.op)
@@ -337,6 +373,14 @@ partial class Stage
                     src.web.CoreWebView2.PostWebMessageAsJson(
                         json.Serialize(new { kind = "folder", path = picker.SelectedPath }));
             }
+            break;
+        case "documents":
+            // Start the modal dialog after WebView2's message callback returns.
+            src.BeginInvoke(new Action(() =>
+            {
+                try { PickDocuments(src, cmd); }
+                catch (Exception err) { Fail(err); }
+            }));
             break;
         case "caption":
             src.Text = cmd.caption + "  ·  AgentGroupPilot";
