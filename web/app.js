@@ -60,7 +60,9 @@ const command = (cmd, content = {}) => post('pilot', { cmd, ...content })
 let store = null,
   revision = 0,
   records = [],
-  defaults = {}
+  defaults = {},
+  account = {},
+  refreshTimer
 const jobStates = {
   running: ['工作中', 'run'],
   waiting: ['等回传', 'run'],
@@ -134,6 +136,7 @@ function runtimes() {
       store.settings = v
       dismissModal()
       save()
+      command('refreshAccount')
     },
   )
 }
@@ -234,6 +237,67 @@ const statusTag = (...a) => {
 }
 const winName = (k) => (k === 'main' ? '协作画布' : resolve(k)?.n?.name || '会话')
 const narrowTitle = (s, cls = '') => `<span class="ellipsis ${cls}" title="${esc(s)}">${esc(s)}</span>`
+function modelName({ model, effort }) {
+  const name = model.replace(/^gpt-([\d.]+)-astra$/i, 'GPT-$1 Astra').replace(/^gpt-/i, 'GPT-')
+  return effort ? name + ' · ' + effort : name
+}
+function sessionModel(r) {
+  const job = sessionJobs(r)
+    .reverse()
+    .find((j) => j.provider || j.model)
+  if (job?.model) return modelName(job)
+  if (job) {
+    const thread = account.threads?.[job.provider]
+    if (thread) return modelName(thread)
+    if (job.requestedModel) return '指定 ' + modelName({ model: job.requestedModel })
+    return account.pending || busy(job) ? '正在确认模型' : '模型未记录'
+  }
+  const settings = store.settings
+  if (r.tool === 'DeepSeek') return '预设 ' + (settings.model || 'deepseek-v4-flash')
+  if (settings.codexModel) return '预设 ' + modelName({ model: settings.codexModel })
+  return account.model ? '默认 ' + modelName(account) : '跟随本机设置'
+}
+function modelReadout(r) {
+  const label = sessionModel(r)
+  return `<span id="session-model" title="${esc(label)}">${esc(label)}</span>`
+}
+function quotaPeriod(minutes) {
+  if (minutes === 10080) return '周额度'
+  if (minutes === 1440) return '日额度'
+  if (!minutes) return '账号额度'
+  if (minutes % 1440 === 0) return minutes / 1440 + ' 天'
+  return minutes % 60 === 0 ? minutes / 60 + ' 小时' : minutes + ' 分钟'
+}
+function quotaHtml() {
+  const time = account.checkedAt ? new Date(account.checkedAt * 1000).toTimeString().slice(0, 5) : ''
+  const header = `<div class="row"><strong class="grow">Codex 额度</strong>
+    <span title="最近更新 · 每 5 分钟自动刷新">${time}</span>
+    <button class="ico" data-act="refreshAccount" title="刷新 Codex 额度" aria-label="刷新 Codex 额度" ${account.pending ? 'disabled' : ''}>${icon('follow', 15)}</button></div>`
+  if (!account.windows?.length) return header + esc(account.error || '正在查询…')
+  return (
+    header +
+    account.windows
+      .map(({ minutes, remaining, reset }) => {
+        const date = reset && new Date(reset * 1000)
+        const when = date
+          ? `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${date.toTimeString().slice(0, 5)} 重置`
+          : '重置时间未知'
+        return `<div class="quota-period ${remaining <= 20 ? 'low' : ''}"><div class="spread">${quotaPeriod(minutes)}<strong>剩余 ${remaining}%</strong></div>
+      <div class="quota-bar"><i style="width:${remaining}%"></i></div>${when}</div>`
+      })
+      .join('')
+  )
+}
+function showAccount() {
+  // A background refresh must leave drafts, selections and open dialogs alone.
+  const quota = $('#quota')
+  if (quota) quota.innerHTML = quotaHtml()
+  const model = $('#session-model')
+  if (model) {
+    const r = home ? current(selected()) : resolve(id)?.r
+    if (r) model.textContent = model.title = sessionModel(r)
+  }
+}
 function rail() {
   const f = flow()
   return `<aside class="rail">
@@ -258,6 +322,7 @@ function rail() {
      )
    })
    .join('')}</div><div class="spacer"></div>
+ <div id="quota">${quotaHtml()}</div>
  <div class="screens"><button class="monitor-info wide" data-act="layout">${icon('screen2', 16)}<span class="grow" style="text-align:left">${hw.screens.length} 块显示器</span>${icon('right', 14)}</button>
  <div class="minis">${hw.screens
    .map(
@@ -297,6 +362,7 @@ function inspector(n) {
  ${btn('launch', icon(pos ? 'windows' : 'pop', 16) + (pos ? '定位独立窗口 · 屏 ' + (pos.screen + 1) : '打开独立窗口'), 'primary wide', n.id)}
  <div class="box"><div class="sectiontitle"><strong>当前会话</strong>${btn('history', '会话 ' + num(r.num) + icon('down', 13), 'textlink', n.id)}</div>
  ${kv('上下文', n.share ? '跨任务共用' : '每个任务独立')}${kv('对话轮数', r.rounds + ' 轮')}
+ <div class="kv"><span>模型</span><strong>${modelReadout(r)}</strong></div>
  <div class="kv"><span>窗口模式</span>${pos ? btn('pin', icon(w.follow ? 'follow' : 'pin', 13) + (w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'textlink compact', pos.id) : '<strong>默认固定</strong>'}</div>
  ${btn('handoff', icon('swap', 16) + '新会话接手', 'wide button', n.id)}</div>
  <div><div class="sectiontitle"><strong>${j ? '最新进展' : r.note ? '交接摘要' : '当前任务目标'}</strong>${btn('edittask', '编辑任务', 'textlink')}</div><div class="bodycopy fine remark">${esc(updates)}</div></div>
@@ -503,7 +569,7 @@ function chat() {
       (old ? '只读' : w.follow ? '跟随画布' : '固定'),
   })
   root.innerHTML = `<section class="chat">
- <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="optional">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</div></div>
+ <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="optional">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(r)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
  <div class="tools">${btn('pin', icon(old ? 'lock' : w.follow ? 'follow' : 'pin', 15) + (old ? '已归档' : w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'minor', id)}
  <span class="divider"></span>${btn('move', icon('screen', 16) + '屏 ' + ((location?.screen ?? 0) + 1), 'ghost pos', id, '移至其他显示器')}${ib('back', 'graph', '定位主画布') + ib('context', 'settings', '节点资料与会话设置', n.id)}</div></header>
  <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${r.rounds} 轮</span><div class="grow"></div>
@@ -1189,12 +1255,15 @@ function forwardToPeers(c, job) {
 function showRecord(k) {
   const j = records.find((j) => j.id === k)
   if (!j) return
+  let model = j.targets ? '手动转发' : '未记录'
+  if (j.requestedModel) model = '指定 ' + modelName({ model: j.requestedModel })
+  if (j.model) model = modelName(j)
   const f = flow(j.flow),
     n = person(j.node, f),
     t = taskOf(f, j.task)
   dialog(
     n.name + ' · ' + jobStates[j.status][0],
-    `<div class="box">${kv('任务', t.name)}${kv('消息来自', j.source)}${kv('工具', j.tool)}${kv('会话', j.provider || '尚未建立')}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(j))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
+    `<div class="box">${kv('任务', t.name)}${kv('消息来自', j.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(j))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
     (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
       btn('openRecord', '打开对应会话', 'primary', j.id),
   )
@@ -1274,6 +1343,9 @@ function action(el) {
       break
     case 'runtime':
       runtimes()
+      break
+    case 'refreshAccount':
+      command('refreshAccount')
       break
     case 'record':
       showRecord(k)
@@ -1722,7 +1794,12 @@ function sync(event) {
     return
   }
   switch (packet.kind) {
+    case 'account':
+      account = packet.account
+      showAccount()
+      return
     case 'hello':
+      account = packet.account || { error: '重启应用后可查看额度' }
       defaults = packet.defaults
       records = packet.jobs
       store = packet.board
@@ -1730,6 +1807,11 @@ function sync(event) {
       if (!store && home) {
         store = newBoard()
         persist()
+      }
+      if (home && packet.account) {
+        clearInterval(refreshTimer)
+        command('refreshAccount')
+        refreshTimer = setInterval(() => command('refreshAccount'), 5 * 60 * 1000)
       }
       break
     case 'flowDeleted':

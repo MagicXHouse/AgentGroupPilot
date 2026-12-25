@@ -24,6 +24,8 @@ def detect():
 
 
 class Peer:
+    timeout = 90
+
     def __init__(self, args, cwd, env, stop):
         self.stop, self.serial = stop, 0
         self.inbox, self.early = queue.Queue(), []
@@ -75,7 +77,7 @@ class Peer:
         self.send(data)
         if notify:
             return
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + self.timeout
         while True:
             packet = self._next(deadline)
             if 'method' not in packet and packet.get('id') == self.serial:
@@ -109,12 +111,16 @@ class Peer:
         p.stdout.close()
 
 
-def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=()):
+def initialize_codex(peer, experimental=False):
     init = {'clientInfo': {'name': 'agent_group_pilot', 'title': 'AgentGroupPilot', 'version': '0.1.0'}}
-    if roots:
+    if experimental:
         init['capabilities'] = {'experimentalApi': True}
     peer.call('initialize', init)
     peer.call('initialized', {}, notify=True)
+
+
+def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on_limits=None):
+    initialize_codex(peer, bool(roots))
     options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
     if model:
         options['model'] = model
@@ -130,13 +136,18 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=()):
     thread = result['thread']['id']
     if session and thread != session:
         raise RuntimeError('恢复的 Codex 会话不匹配')
-    track(thread, '')
+    resolved = result.get('model') or result['thread'].get('model')
+    effort = result.get('reasoningEffort') or result['thread'].get('reasoningEffort')
+    track(thread, '', resolved, effort)
     turn = peer.call('turn/start', {'threadId': thread, 'input': [
         {'type': 'text', 'text': prompt}]})['turn']['id']
-    track(thread, turn)
+    track(thread, turn, resolved, effort)
     answer = partial = ''
     for packet in peer.events():
         method, data = packet.get('method'), packet.get('params') or {}
+        if method == 'account/rateLimits/updated' and on_limits:
+            on_limits(data.get('rateLimits'))
+            continue
         if method == 'item/tool/call':
             if (data.get('threadId') != thread or data.get('turnId') != turn
                     or data.get('tool') != references.TOOL['name'] or data.get('namespace')):
@@ -153,6 +164,8 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=()):
             return answer
         if data.get('turnId') != turn:
             continue
+        if method == 'model/rerouted' and data.get('toModel'):
+            track(thread, turn, data['toModel'], effort)
         if method == 'item/agentMessage/delta':
             partial += data['delta']
             progress(partial)
@@ -189,6 +202,9 @@ def deepseek(peer, cwd, mode, model, session, prompt, track, progress):
         if root is None or info.get('turn') != root:
             continue
         if kind == 'assistant/message':
+            actual = (info['message'].get('source') or {}).get('model')
+            if actual:
+                track(sid, message, actual, None)
             answer = '\n'.join(b['text'] for b in info['message']['content'] if b['type'] == 'text')
             progress(answer)
         if kind == 'turn/end':
@@ -198,16 +214,21 @@ def deepseek(peer, cwd, mode, model, session, prompt, track, progress):
             return answer
 
 
+def cli_environment():
+    env = os.environ.copy()
+    # Keep desktop configuration out of child sessions.
+    for key in ('AGP_HOME', 'AGP_CODEX', 'AGP_DSH', 'AGP_WEBVIEW2_SDK'):
+        env.pop(key, None)
+    return env
+
+
 def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     is_codex = tool == 'Codex'
     binary = config['codex' if is_codex else 'dsh']
     if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
         raise ValueError('未找到 ' + tool + '，请在画布的「运行设置」指定程序路径')
     mode = 'workspace-write' if writable else 'read-only'
-    env = os.environ.copy()
-    # Keep desktop configuration out of child sessions.
-    for key in ('AGP_HOME', 'AGP_CODEX', 'AGP_DSH', 'AGP_WEBVIEW2_SDK'):
-        env.pop(key, None)
+    env = cli_environment()
     if is_codex:
         args = [binary, 'app-server', '--stdio']
         model = config.get('codexModel', '')
@@ -219,7 +240,10 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     completed = False
     try:
         params = (peer, str(cwd), mode, model, session, prompt, track, progress)
-        answer = codex(*params, roots=config.get('references', ())) if is_codex else deepseek(*params)
+        if is_codex:
+            answer = codex(*params, roots=config.get('references', ()), on_limits=config.get('on_limits'))
+        else:
+            answer = deepseek(*params)
         if not answer or not answer.strip():
             raise RuntimeError('运行时没有返回最终文本，自动协作已停止')
         completed = True

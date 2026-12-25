@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+from unittest.mock import patch
 
 from pilot import references, runtimes
 from pilot.coordination import context, delegation, materials
@@ -40,7 +41,7 @@ class PilotTests(unittest.TestCase):
 
     def run_cli(self, cfg, tool, cwd, write, session, prompt, stop, track, progress):
         self.calls.append((tool, session, prompt))
-        track(session or 'session-' + cwd.name, 'turn-' + str(len(self.calls)))
+        track(session or 'session-' + cwd.name, 'turn-' + str(len(self.calls)), 'test-model', 'high')
         return self.reply(prompt)
 
     def ask(self, key='boss', task='a', **opts):
@@ -148,11 +149,52 @@ class PilotTests(unittest.TestCase):
         reopened = Engine(self.path, self.events.append, self.run_cli)
         try:
             self.assertEqual(reopened.jobs[job['id']]['status'], 'unknown')
+            self.assertEqual(reopened.jobs[job['id']]['model'], 'test-model')
+            self.assertEqual(reopened.jobs[job['id']]['effort'], 'high')
             self.assertEqual(len(self.calls), 1)
             self.assertFalse(reopened.active)
             self.assertEqual(reopened.board, self.engine.board)
         finally:
             reopened.close()
+
+    def test_account_refresh_is_shared_nonblocking_and_keeps_newer_limits(self):
+        release = threading.Event()
+        def lookup(*args):
+            release.wait(3)
+            return dict(windows=[], checkedAt=1, model='local-default')
+
+        request = dict(cmd='refreshAccount', window='main')
+        with patch('pilot.account.read', side_effect=lookup) as read:
+            self.engine.handle(dict(cmd='refreshAccount', window='chat'))
+            self.assertFalse(self.engine.account_info)
+            self.engine.handle(request)
+            self.engine.handle(request)
+            self.assertTrue(self.engine.account_info['pending'])
+            self.ask()
+            self.assertEqual(self.finish()[0]['status'], 'done')
+            self.engine._limits_updated(dict(primary=dict(usedPercent=38)))
+            release.set()
+            self.engine.account_reader.join(3)
+            read.assert_called_once()
+        self.engine.handle(dict(cmd='hello', window='chat'))
+        snapshot = self.events[-1]['account']
+        self.assertFalse(snapshot['pending'])
+        self.assertEqual(snapshot['windows'][0]['remaining'], 62)
+        self.assertEqual(snapshot['model'], 'local-default')
+        self.assertEqual(self.engine.rev, 1)
+
+    def test_refresh_timeout_does_not_expose_details_or_stale_limits(self):
+        request = dict(cmd='refreshAccount', window='main')
+        with patch('pilot.account.read', return_value=dict(windows=[dict(remaining=15)], checkedAt=1)):
+            self.engine.handle(request)
+            self.engine.account_reader.join(3)
+        with patch('pilot.account.read', side_effect=TimeoutError('private')):
+            self.engine.handle(request)
+            self.engine.account_reader.join(3)
+        info = self.events[-1]['account']
+        self.assertFalse(info['pending'])
+        self.assertFalse(info['windows'])
+        self.assertNotIn('private', info['error'])
 
     def test_documents_and_handoff(self):
         root = self.path / 'work'
@@ -321,16 +363,24 @@ class ProtocolTests(unittest.TestCase):
     def test_codex_ignores_commentary_and_foreign_turn(self):
         class Peer:
             def call(self, method, params, **kwargs):
-                return {'thread': {'id': 's'}, 'turn': {'id': 't'}, 'sandbox': {'type': 'readOnly'}}
+                return {'thread': {'id': 's'}, 'turn': {'id': 't'}, 'sandbox': {'type': 'readOnly'},
+                        'model': 'reported', 'reasoningEffort': 'xhigh'}
 
             def events(self):
+                yield dict(method='account/rateLimits/updated', params=dict(rateLimits={'limitId': 'codex'}))
+                for turn in ('t', 'foreign'):
+                    yield dict(method='model/rerouted', params=dict(threadId='s', turnId=turn, toModel=turn+'-model'))
                 for turn, phase in [('t', 'final_answer'), ('foreign', None), ('t', 'commentary')]:
                     yield dict(method='item/completed', params=dict(threadId='s', turnId=turn,
                                item=dict(type='agentMessage', text=str(phase), phase=phase)))
                 yield dict(method='turn/completed',
                            params=dict(threadId='s', turn=dict(id='t', status='completed')))
-        result = runtimes.codex(Peer(), '.', 'read-only', '', 's', 'test', lambda *a: None, print)
+        models, limits = [], []
+        result = runtimes.codex(Peer(), '.', 'read-only', 'requested', 's', 'test',
+                                lambda *a: models.append(a), print, on_limits=limits.append)
         self.assertEqual(result, 'final_answer')
+        self.assertEqual(limits, [{'limitId': 'codex'}])
+        self.assertEqual(models[1:], [('s', 't', 'reported', 'xhigh'), ('s', 't', 't-model', 'xhigh')])
 
     def test_codex_permission_mismatch_before_prompt(self):
         calls = []
@@ -356,7 +406,12 @@ class ProtocolTests(unittest.TestCase):
                 yield event('turn/end', turn=0, reason=dict(kind='completed'))
                 yield event('agent/inbox/spliced', inserted=[dict(id='m')])
                 yield event('turn/start', turn=1)
+                for turn in (1, 2):
+                    yield event('assistant/message', turn=turn, message=dict(source=dict(model='deep-'+str(turn)),
+                                content=[dict(type='text', text='result')]))
                 yield event('turn/end', turn=2, reason=dict(kind='completed'))
                 yield event('turn/end', turn=1, reason=dict(kind='error'))
+        models = []
         with self.assertRaises(RuntimeError):
-            runtimes.deepseek(Peer(), '.', 'read-only', 'm', 's', 'test', lambda *a: None, print)
+            runtimes.deepseek(Peer(), '.', 'read-only', 'm', 's', 'test', lambda *a: models.append(a), lambda t: None)
+        self.assertEqual(models[-1], ('s', 'm', 'deep-1', None))

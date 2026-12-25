@@ -521,6 +521,57 @@ small,
   flex: 1;
   min-height: 20px;
 }
+#quota {
+  padding: 10px 9px 15px;
+  border-top: 1px solid #ffffff20;
+  font-size: 12px;
+  color: #abb9d6;
+  font-variant-numeric: tabular-nums;
+}
+#quota .row {
+  gap: 5px;
+  margin: 0 -4px 4px 0;
+}
+#quota .row strong {
+  color: #e5ebfc;
+  font-size: 13px;
+}
+#quota button:disabled svg {
+  animation: refreshing 1.2s linear infinite;
+}
+@keyframes refreshing {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+.quota-period {
+  --level: #71e2c6;
+}
+.quota-period.low {
+  --level: #ffcb82;
+}
+.quota-period + .quota-period {
+  margin-top: 12px;
+}
+.quota-period .spread {
+  color: #d4def4;
+  gap: 4px;
+}
+.quota-period strong {
+  color: var(--level);
+}
+.quota-bar {
+  height: 5px;
+  margin: 6px 0;
+  background: #ffffff24;
+  border-radius: 6px;
+}
+.quota-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--level);
+}
 .screens {
   padding: 13px 10px 2px;
   border-top: 1px solid #ffffff20;
@@ -893,6 +944,10 @@ small,
 }
 .chatbar .mut {
   margin-top: 1px;
+}
+.chatbar #session-model {
+  color: #5053ba;
+  font-weight: 550;
 }
 .chatbar .row {
   gap: 6px;

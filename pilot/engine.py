@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 
-from . import runtimes
+from . import account, runtimes
 from .coordination import build_prompt, context, delegation, materials, workspace
 
 ACTIVE = ('running', 'waiting', 'stopping')
@@ -35,6 +35,10 @@ class Engine:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.active, self.busy, self.threads = {}, {}, set()
+        self.account_info = {}
+        self.account_stop = threading.Event()
+        self.account_reader = None
+        self.account_binary = None
         self.db = sqlite3.connect(self.directory / 'pilot.sqlite3', check_same_thread=False)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS board(rev INTEGER, value TEXT);
@@ -79,7 +83,9 @@ class Engine:
         with self.lock:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev,
-                               jobs=list(self.jobs.values()), defaults=runtimes.detect()))
+                               jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info))
+            elif cmd == 'refreshAccount' and source == 'main' and self.board:
+                self._refresh_account()
             elif cmd in ('save', 'deleteFlow'):
                 try:
                     if cmd == 'deleteFlow':
@@ -102,6 +108,56 @@ class Engine:
                 if request['rev'] != self.rev:
                     raise ValueError('配置有变化，请核对后再发送')
                 self.start(request, source)
+
+    def _publish_account(self, **changes):
+        self.account_info = {**self.account_info, **changes}
+        self.emit(dict(kind='account', account=self.account_info))
+
+    def _refresh_account(self):
+        # Called under lock. Only one CLI reads account data for all windows.
+        if self.account_info.get('pending') or self.account_stop.is_set():
+            return
+        binary = self.board['settings'].get('codex', '')
+        if binary != self.account_binary:
+            self.account_binary, self.account_info = binary, {}
+        known = self.account_info.get('threads', {})
+        providers = list(dict.fromkeys(
+            j['provider'] for j in reversed(self.jobs.values())
+            if j['tool'] == 'Codex' and j.get('provider') and not j.get('model')
+            and j['provider'] not in known))[:24]
+        self._publish_account(pending=True)
+        started = time.time()
+
+        def read():
+            try:
+                info = account.read(binary, self.directory, self.account_stop, providers)
+            except Exception:
+                info = dict(error='暂时无法读取 Codex 额度')
+            with self.lock:
+                if self.account_stop.is_set():
+                    return
+                if self.board['settings'].get('codex', '') != binary:
+                    self.account_info = {}
+                    self._refresh_account()
+                    return
+                # A running turn may already have supplied fresher limits.
+                if self.account_info.get('checkedAt', 0) > info.get('checkedAt', started):
+                    info = {k: v for k, v in info.items() if k not in ('checkedAt', 'error', 'windows')}
+                else:
+                    info.setdefault('windows', [])
+                    info.setdefault('error', '')
+                    info.setdefault('checkedAt', 0)
+                info['threads'] = {**known, **info.get('threads', {})}
+                self._publish_account(pending=False, **info)
+
+        self.account_reader = threading.Thread(target=read, daemon=True)
+        self.account_reader.start()
+
+    def _limits_updated(self, snapshot):
+        with self.lock:
+            windows = account.windows(snapshot, self.account_info.get('windows', []))
+            if windows and windows != self.account_info.get('windows'):
+                self._publish_account(windows=windows, checkedAt=time.time(), error='')
 
     def _delete_flow(self, key, rev):
         if rev != self.rev or self.board['work'] != key:
@@ -215,6 +271,10 @@ class Engine:
             job = dict(id=uid(), chain=chain.id, flow=chain.flow, task=chain.task, node=node['id'],
                        sid=run['sid'], tool=run['tool'], source=source, text=text, targets=targets,
                        answer='', error='', at=time.time(), status='running')
+            if not targets:
+                setting = 'codexModel' if run['tool'] == 'Codex' else 'model'
+                job['requestedModel'] = chain.board['settings'].get(setting) or (
+                    'deepseek-v4-flash' if run['tool'] == 'DeepSeek' else '')
             self.jobs[job['id']] = job
             self.update(job)
             return job
@@ -309,16 +369,17 @@ class Engine:
             raise ValueError('工作目录或权限已变，请先用「新会话接手」创建干净会话')
         filtered = [m for m in peers if m['id'] in permissions]
         docs = materials(cwd, node['docs'])
-        config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d])
+        config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d],
+                      on_limits=self._limits_updated)
         prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
                               job['text'], bool(permissions), docs)
 
-        def track(provider_id, turn_id):
+        def track(provider_id, turn_id, model=None, effort=None):
             with self.lock:
                 with self.db:
                     self.db.execute('INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)',
                                     (sid, provider_id, str(cwd), node['perm']))
-                self.update(job, provider=provider_id, turn=turn_id)
+                self.update(job, provider=provider_id, turn=turn_id, model=model, effort=effort)
 
         last = 0
 
@@ -333,10 +394,13 @@ class Engine:
 
     def close(self):
         with self.lock:
+            self.account_stop.set()
             for chain in self.active.values():
                 chain.stop.set()
             pending = list(self.threads)
         for worker in pending:
             worker.join(timeout=8)
+        if self.account_reader:
+            self.account_reader.join(timeout=2)
         if not self.threads:
             self.db.close()
