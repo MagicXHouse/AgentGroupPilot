@@ -1,0 +1,273 @@
+"""SQLite is the source of truth. One reservation covers an entire conversation branch."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+import uuid
+
+from . import runtimes
+from .coordination import build_prompt, context, delegation, workspace
+
+ACTIVE = ('running', 'waiting', 'stopping')
+BUDGET = 12
+
+
+def uid():
+    return uuid.uuid4().hex
+
+
+class Chain:
+    def __init__(self, board, flow, task, auto):
+        self.id, self.stop = uid(), threading.Event()
+        self.board, self.flow, self.task, self.auto = board, flow, task, auto
+        self.remaining = BUDGET
+
+    def get(self, node):
+        return context(self.board, self.flow, self.task, node)
+
+
+class Engine:
+    def __init__(self, directory, emit, runner=runtimes.run):
+        self.directory, self.emit, self.runner = Path(directory), emit, runner
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.active, self.busy, self.threads = {}, {}, set()
+        self.db = sqlite3.connect(self.directory / 'pilot.sqlite3', check_same_thread=False)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS board(rev INTEGER, value TEXT);
+            CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, provider_id TEXT, cwd TEXT, perm TEXT);
+        """)
+        row = self.db.execute('SELECT * FROM board').fetchone()
+        self.rev, self.board = (row[0], json.loads(row[1])) if row else (0, None)
+        self.jobs = {}
+        for (value,) in self.db.execute('SELECT value FROM jobs ORDER BY rowid').fetchall():
+            job = json.loads(value)
+            if job['status'] in ACTIVE:
+                job.update(status='unknown', error='上次运行中断，结果待核对。未自动重派。')
+                self._save(job)
+            self.jobs[job['id']] = job
+
+    def _save(self, job):
+        with self.db:
+            self.db.execute('INSERT INTO jobs VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+                            (job['id'], json.dumps(job, ensure_ascii=False)))
+
+    def update(self, job, **changes):
+        with self.lock:
+            job.update(changes)
+            self._save(job)
+            self.emit(dict(kind='job', job=job.copy()))
+
+    def handle(self, request):
+        source, cmd = request['window'], request['cmd']
+        with self.lock:
+            if cmd == 'hello':
+                self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev,
+                               jobs=list(self.jobs.values()), defaults=runtimes.detect()))
+            elif cmd == 'save':
+                try:
+                    self._store(request['board'], request['rev'])
+                except Exception as exc:
+                    self.emit(dict(kind='reset', target=source, board=self.board, rev=self.rev,
+                                   message=str(exc)))
+            elif cmd == 'stop':
+                chain = self.active.get(request['chain'])
+                if chain:
+                    chain.stop.set()
+                    for job in self.jobs.values():
+                        if job['chain'] == chain.id and job['status'] in ACTIVE:
+                            self.update(job, status='stopping')
+            elif cmd == 'send':
+                if request['rev'] != self.rev:
+                    raise ValueError('配置有变化，请核对后再发送')
+                self.start(request, source)
+
+    def _store(self, board, rev):
+        if rev != self.rev:
+            raise ValueError('其他窗口刚保存了修改，本窗已同步，请重试')
+        for chain in self.active.values():
+            # Window positions, task selection and unrelated tasks remain editable.
+            for sid, owner in self.busy.items():
+                if owner != chain.id:
+                    continue
+                job = next(j for j in reversed(self.jobs.values()) if j['sid'] == sid)
+                new = context(board, chain.flow, chain.task, job['node'])
+                old = chain.get(job['node'])
+                def settings(ctx):
+                    flow, task, node, run, _ = ctx
+                    fields = {k: v for k, v in node.items() if k not in ('x', 'y', 'runs')}
+                    return flow['goal'], task, fields, run['sid']
+                if settings(new) != settings(old) or board['settings'] != chain.board['settings']:
+                    raise ValueError('成员正在工作，请先停止协作再修改它的配置或交接')
+        with self.db:
+            self.db.execute('DELETE FROM board')
+            self.db.execute('INSERT INTO board VALUES(?,?)',
+                            (rev + 1, json.dumps(board, ensure_ascii=False)))
+        self.rev, self.board = rev + 1, board
+        self.emit(dict(kind='board', board=board, rev=self.rev))
+
+    def start(self, req, source):
+        chain = Chain(self.board, req['flow'], req['task'], bool(req['auto']))
+        ctx = chain.get(req['node'])
+        sid = ctx[3]['sid']
+        if sid != req['sid']:
+            raise ValueError('旧会话只读，请切回最新会话')
+        if sid in self.busy:
+            raise ValueError('该会话正在工作，可停止后重新发送')
+        if not req['text'].strip() or len(req['text']) > 24000:
+            raise ValueError('请发送 1 至 24000 字')
+        targets = req.get('targets')
+        if targets is not None:
+            if not isinstance(targets, list):
+                raise ValueError('请选择同事')
+            allowed = {m['id'] for m in ctx[4]}
+            if (not 1 <= len(targets) <= 6 or len(set(targets)) != len(targets)
+                    or not set(targets).issubset(allowed)):
+                raise ValueError('请选择 1 至 6 位允许联系的同事')
+            chain.auto = False
+        self.active[chain.id] = chain
+        self.busy[sid] = chain.id
+        job = self._new(chain, ctx, '你', req['text'], targets)
+        if not targets:
+            self.emit(dict(kind='sent', target=source, draft=req['draft'], text=req['text']))
+        worker = threading.Thread(target=self._root, args=(chain, ctx, job), daemon=True)
+        self.threads.add(worker)
+        worker.start()
+
+    def _new(self, chain, ctx, source, text, targets=None):
+        with self.lock:
+            if chain.stop.is_set():
+                raise InterruptedError('已停止')
+            if chain.remaining < 1:
+                raise ValueError('已达到本次自动协作轮数上限，请人工确认下一步')
+            chain.remaining -= 1
+            _, _, node, run, _ = ctx
+            job = dict(id=uid(), chain=chain.id, flow=chain.flow, task=chain.task, node=node['id'],
+                       sid=run['sid'], tool=run['tool'], source=source, text=text, targets=targets,
+                       answer='', error='', at=time.time(), status='running')
+            self.jobs[job['id']] = job
+            self.update(job)
+            return job
+
+    def _root(self, chain, ctx, job):
+        try:
+            self._branch(chain, ctx, job, [])
+        finally:
+            with self.lock:
+                self.active.pop(chain.id, None)
+                self.busy = {k: v for k, v in self.busy.items() if v != chain.id}
+                self.threads.discard(threading.current_thread())
+
+    def _branch(self, chain, ctx, job, ancestors):
+        node, run = ctx[2:4]
+        route = ancestors + [node['id']]
+        try:
+            for step in range(4):
+                peers = {m['id'] for m in ctx[4]} - set(route)
+                can_send = chain.auto and len(route) < 4 and step < 3
+                if job['targets']:
+                    calls = [dict(to=k, message=job['text']) for k in job['targets']]
+                    names = [chain.get(c['to'])[2]['name'] for c in calls]
+                    answer = '由你指定协作 · ' + '、'.join(names)
+                else:
+                    answer = self._turn(chain, ctx, job, peers if can_send else set())
+                    if chain.auto and answer.startswith('```agp'):
+                        self.update(job, answer=answer)
+                    calls = delegation(answer, peers if can_send else set()) if chain.auto else []
+                if chain.stop.is_set():
+                    raise InterruptedError('已停止')
+                if not calls:
+                    self.update(job, status='done', answer=answer)
+                    return answer
+                self.update(job, status='waiting', answer=answer)
+                children = self._reserve(chain, calls, node['name'])
+                with ThreadPoolExecutor(max_workers=len(children)) as group:
+                    pending = []
+                    for child, work in children:
+                        pending.append((child[2]['name'], group.submit(
+                            self._branch, chain, child, work, route)))
+                    replies = [(name, future.result()) for name, future in pending]
+                if not all(text for _, text in replies):
+                    failed = '、'.join(name for name, text in replies if not text)
+                    raise RuntimeError(f'{failed} 没有完成，请查看原对话。未自动汇总。')
+                results = [dict(name=k, reply=v) for k, v in replies]
+                if job['targets']:
+                    results.insert(0, dict(name='用户指定的评审内容', reply=job['text']))
+                feedback = json.dumps(results, ensure_ascii=False)
+                if len(feedback) > 96000:
+                    raise ValueError('回传内容超过 96000 字，请查看原对话后手动处理')
+                prior = job
+                job = self._new(chain, ctx, '协作回传', feedback)
+                self.update(prior, status='done')
+        except Exception as exc:
+            cancelled = chain.stop.is_set()
+            self.update(job, status='stopped' if cancelled else 'failed',
+                        error='已停止本次协作' if cancelled else (str(exc)[:600] or '运行失败'))
+        finally:
+            with self.lock:
+                self.busy.pop(run['sid'], None)
+
+    def _reserve(self, chain, calls, source):
+        # Validate the entire batch before starting any one recipient.
+        with self.lock:
+            if len(calls) + 1 > chain.remaining:
+                raise ValueError('本次协作剩余轮数不足，未继续派工')
+            children = []
+            for call in calls:
+                child = chain.get(call['to'])
+                live = context(self.board, chain.flow, chain.task, call['to'])
+                if any(live[2][k] != child[2][k]
+                       for k in child[2] if k not in ('x', 'y', 'runs')):
+                    raise ValueError('收件人配置已变，请重新确认')
+                sid = child[3]['sid']
+                if sid in self.busy or sid != live[3]['sid']:
+                    raise ValueError(child[2]['name'] + ' 忙碌或已交接，整批未发送')
+                children.append((child, call['message']))
+            for child, _ in children:
+                self.busy[child[3]['sid']] = chain.id
+            return [(child, self._new(chain, child, source, request))
+                    for child, request in children]
+
+    def _turn(self, chain, ctx, job, permissions):
+        flow, task, node, run, peers = ctx
+        sid = run['sid']
+        cwd = workspace(self.directory, node)
+        writable = node['perm'] == '允许写入'
+        with self.lock:
+            row = self.db.execute('SELECT * FROM sessions WHERE sid=?', (sid,)).fetchone()
+        if row and row[2:] != (str(cwd), node['perm']):
+            raise ValueError('工作目录或权限已变，请先用「新会话接手」创建干净会话')
+        filtered = [m for m in peers if m['id'] in permissions]
+        prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
+                              job['text'], bool(permissions))
+
+        def track(provider_id, turn_id):
+            with self.lock:
+                with self.db:
+                    self.db.execute('INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)',
+                                    (sid, provider_id, str(cwd), node['perm']))
+                self.update(job, provider=provider_id, turn=turn_id)
+
+        last = 0
+
+        def progress(text):
+            nonlocal last
+            if text and time.monotonic() - last > .35:
+                last = time.monotonic()
+                self.update(job, answer=text)
+
+        return self.runner(chain.board['settings'], run['tool'], cwd, writable,
+                           row[1] if row else '', prompt, chain.stop, track, progress)
+
+    def close(self):
+        with self.lock:
+            for chain in self.active.values():
+                chain.stop.set()
+            pending = list(self.threads)
+        for worker in pending:
+            worker.join(timeout=8)
+        if not self.threads:
+            self.db.close()

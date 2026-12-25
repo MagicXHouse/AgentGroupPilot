@@ -1,0 +1,1639 @@
+'use strict'
+Object.assign(paths, {
+  pin: 'M15 3l6 6-2 2-1-1-5 6 1 3-1 1-9-9 1-1 3 1 6-5-1-1 2-2Zm-6 12-6 6',
+  screen: 'M3 4h18v13H3zM8 21h8m-4 0v-4',
+  screen2: 'M3 4h13v11H3zM8 19h5m-3 0v-4m9-7h3v11h-6',
+  tiles: 'M3 4h18v16H3zM11 4v16m0-8h10',
+  save: 'M4 3h13l4 4v14H3V3h1Zm3 0v6h9V3M7 21v-8h10v8',
+  flask: 'M9 3h6m-5 0v6l-6 10a1.3 1.3 0 0 0 1 2h14a1.3 1.3 0 0 0 1-2L14 9V3M8 13h8',
+  follow: 'M3 5v6h6M21 19v-6h-6M4 11a8 8 0 0 1 15-3m1 5a8 8 0 0 1-15 3',
+  windows: 'M3 7h14v14H3zM7 3h14v14M3 11h14',
+  archive: 'M3 4h18v5H3zM5 9v11h14V9m-9 4h4',
+  people:
+    'M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M13 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0Zm4-3a4 4 0 0 1 0 7m1 4q4 0 4 6',
+  align: 'M4 3v18M20 3v18M8 6h8v4H8zM8 14h8v4H8z',
+  float: 'M3 4h18v16H3zM3 9h18M8 9v11',
+  flag: 'M5 22V3m0 1h14l-3 5 3 5H5',
+  note: 'M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3',
+  more: 'M5 12h.1m6.9 0h.1m6.9 0h.1',
+})
+const $ = (s, p = document) => p.querySelector(s),
+  $$ = (s, p = document) => [...p.querySelectorAll(s)]
+const root = $('#root'),
+  overlay = $('#overlay'),
+  notice = $('#notice')
+const esc = (s) =>
+  String(s ?? '').replace(
+    /[&<>"']/g,
+    (k) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[k],
+  )
+const num = (i) => String(i).padStart(2, '0'),
+  uid = () => crypto.randomUUID().replaceAll('-', ''),
+  clamp = (v, a, b) => Math.max(a, Math.min(b, v)),
+  copy = (o) => structuredClone(o)
+const id = new URLSearchParams(location.search).get('window') || 'main',
+  home = id === 'main',
+  bridge = window.chrome?.webview
+const glyph = icon,
+  btn = (a, text, cls = 'button', k = '', tip = '') =>
+    `<button type="button" class="${cls}" data-act="${a}" data-k="${esc(k)}" ${tip ? 'title="' + esc(tip) + '" aria-label="' + esc(tip) + '"' : ''}>${text}</button>`
+const ib = (a, g, t, k = '') => btn(a, icon(g, 16), 'ico', k, t)
+const themes = {
+  main: ['#505ccb', '#e5e8ff', '#bcbefe', 'graph'],
+  lead: ['#665ae3', '#efedff', '#bfb4ff', 'crown'],
+  qa: ['#2270d3', '#e7f1ff', '#8bbfff', 'shield'],
+  lean: ['#b96715', '#fff1dd', '#ffc77e', 'trim'],
+  dev: ['#00856e', '#def7ef', '#73dcc7', 'code'],
+  check: ['#b64e90', '#fce8f5', '#f4a4d5', 'review'],
+  generic: ['#5266a4', '#edf0ff', '#a6b3ef', 'bot'],
+}
+const colors = (n) => themes[n?.lead ? 'lead' : n?.color || n?.id] || themes.generic
+const tone = (n) => {
+  const [h, t, d] = colors(n)
+  return `--hue:${h};--tint:${t};--nightink:${d}`
+}
+const av = (n, size = '') =>
+  `<span class="avatar ${size} ${n.lead ? 'chief' : ''}" style="${tone(n)}">${glyph(colors(n)[3], { sm: 16, tiny: 14, lg: 24 }[size] || 21)}</span>`
+const post = (op, extras = {}) => bridge?.postMessage({ op, ...extras })
+const command = (cmd, content = {}) => post('pilot', { cmd, ...content })
+let store = null,
+  revision = 0,
+  records = [],
+  defaults = {}
+const jobStates = {
+  running: ['工作中', 'run'],
+  waiting: ['等回传', 'run'],
+  done: ['已回复', 'ok'],
+  failed: ['未完成', 'warn'],
+  stopped: ['已停止', 'dim'],
+  stopping: ['停止中', 'warn'],
+  unknown: ['待核对', 'warn'],
+}
+const busy = (j) => j && ['running', 'waiting', 'stopping'].includes(j.status)
+const sessionJobs = (r, t) => records.filter((j) => j.sid === r.sid && (!t || j.task === t))
+const lastJob = (r, t) => sessionJobs(r, t).at(-1)
+const stamp = (j) => new Date(j.at * 1000).toTimeString().slice(0, 5)
+const autoTalk = {}
+function newBoard() {
+  return {
+    work: 'team',
+    windows: {},
+    presets: [],
+    settings: { ...defaults },
+    flows: [
+      {
+        key: 'team',
+        name: '我的工作流',
+        goal: '自由协作，重要决定交给我。',
+        members: [],
+        task: 'first',
+        tasks: [{ id: 'first', name: '第一次讨论', goal: '讨论一个想法，比较不同方案的利弊。', no: 'T-001' }],
+      },
+    ],
+  }
+}
+function starter() {
+  const f = flow()
+  if (f.members.length) return
+  const roles = [
+    ['工头', 'Codex', '协调成员，收集独立意见，汇总分歧和建议，交给我决定。'],
+    ['正确性评委', 'Codex', '找出最小反例，说明失败条件和验证方法。'],
+    ['简化评委', 'DeepSeek', '提出更简单的做法，说明会失去什么。'],
+  ]
+  const ids = roles.map(() => uid())
+  f.members = roles.map(([name, tool, job], i) => ({
+    name,
+    tool,
+    job,
+    id: ids[i],
+    lead: i === 0,
+    share: i === 0,
+    to: i ? [ids[0]] : [],
+    folder: '',
+    perm: '只读',
+    docs: '',
+    runs: {},
+    color: ['lead', 'qa', 'lean'][i],
+  }))
+  f.selected = ids[0]
+  save()
+}
+function runtimes() {
+  const s = store.settings
+  form(
+    '运行设置',
+    `<div class="fine">使用本机 CLI 的登录状态。程序路径只保存在本机，请仅选择你信任的官方工具。</div>
+ ${field('Codex 程序', 'codex', s.codex, 0, 'codex.exe 的完整路径')}
+ ${field('Codex 模型（留空沿用本机设置）', 'codexModel', s.codexModel)}
+ ${field('DeepSeek Harness 程序', 'dsh', s.dsh, 0, 'dsh.cmd 或 dsh.exe 的完整路径')}
+ ${field('DeepSeek 模型', 'model', s.model)}
+ <small>发送消息会使用对应账号的额度。允许协作时，同事会收到派工内容，回复会回到发起方。每次最多 12 轮，单批最多 6 位成员。</small>`,
+    '保存',
+    (v) => {
+      store.settings = v
+      dismissModal()
+      save()
+    },
+  )
+}
+let hw = { screens: [], slots: [] }
+let editing = false,
+  connect = '',
+  zoom = 1,
+  drag = null,
+  ignoreClick = false,
+  nTimer,
+  view = 'none',
+  sheet = null,
+  layout = null,
+  userText = {},
+  htmlKey = ''
+const flow = (key = store.work) => store.flows.find((f) => f.key === key)
+const person = (k, f = flow()) => f.members.find((n) => n.id === k)
+const selected = () => person(flow().selected) || flow().members[0]
+const taskOf = (f = flow(), tid = f.task) => f.tasks.find((t) => t.id === tid)
+const pages = (n, t = flow().task) => n.runs[n.share ? '*' : t]
+const current = (n, t) => pages(n, t).at(-1)
+
+const allows = (n, o) => n.id !== o.id && (n.lead || n.to.includes(o.id))
+function seed() {
+  for (const f of store.flows)
+    for (const n of f.members)
+      for (const t of f.tasks) {
+        const k = n.share ? '*' : t.id
+        if (n.runs[k]) continue
+        n.runs[k] = [{ sid: uid(), num: 1, tool: n.tool, note: '', origin: t.id }]
+      }
+}
+function countRounds() {
+  for (const f of store.flows)
+    for (const n of f.members)
+      for (const r of Object.values(n.runs).flat())
+        r.rounds = sessionJobs(r).filter((j) => j.status === 'done').length
+}
+const slot = (k) => hw.slots.find((x) => x.id === k)
+const binding = (n, f = flow(), t = f.task) => ({
+  flow: f.key,
+  node: n.id,
+  task: t,
+  sid: current(n, t).sid,
+  follow: false,
+})
+function resolve(wid) {
+  const w = store.windows[wid]
+  if (!w) return
+  let f = flow(w.flow)
+  if (!f) return
+  const n = person(w.node, f),
+    t = taskOf(f, w.follow ? f.task : w.task)
+  if (!t || !n) return
+  const list = pages(n, t.id),
+    r = w.follow
+      ? list.at(-1)
+      : Object.values(n.runs)
+          .flat()
+          .find((r) => r.sid === w.sid) || list.at(-1)
+  return { w, n, t, f, r, list, old: r !== list.at(-1) }
+}
+const matching = (n, f = flow()) =>
+  hw.slots.filter(
+    (x) => x.id !== 'main' && store.windows[x.id]?.flow === f.key && store.windows[x.id]?.node === n.id,
+  )
+const openFor = (n, f = flow(), t = f.task) =>
+  matching(n, f).find((x) => {
+    const c = resolve(x.id)
+    return c && !c.old && c.t.id === t
+  })
+function msg(s) {
+  notice.textContent = s
+  clearTimeout(nTimer)
+  nTimer = setTimeout(() => (notice.textContent = ''), 2300)
+}
+function persist() {
+  seed()
+  countRounds()
+  command('save', { board: store, rev: revision++ })
+}
+function save() {
+  persist()
+  render()
+}
+const screenName = (i) => (i === 0 ? '主屏' : '显示器 ' + (i + 1))
+function status(n, f = flow(), t = f.task) {
+  const r = current(n, t)
+  const j = lastJob(r, t),
+    active = lastJob(r)
+  if (busy(active)) return active.task === t ? jobStates[active.status] : ['其他任务', 'run']
+  if (j) return jobStates[j.status]
+  return r.note ? ['已接手', 'ok'] : ['待命', 'dim']
+}
+const statusTag = (...a) => {
+  const [t, c] = status(...a)
+  return `<span class="status ${c}">${t}</span>`
+}
+const winName = (k) => (k === 'main' ? '协作画布' : resolve(k)?.n?.name || '会话')
+const narrowTitle = (s, cls = '') => `<span class="ellipsis ${cls}" title="${esc(s)}">${esc(s)}</span>`
+function rail() {
+  const f = flow()
+  return `<aside class="rail">
+ <div class="brand">${mark}AgentGroupPilot</div>
+ ${btn('flows', icon('layers', 18) + `<span class="grow"><small>工作流</small>${narrowTitle(f.name)}</span>` + icon('down', 15), 'workflow wide')}
+ <div class="railgroup"><div class="sectiontitle"><span>任务　${f.tasks.length}</span>${ib('newtask', 'plus', '新建任务')}</div>
+ ${f.tasks.map((t) => btn('task', `<span class="dot ${records.some((j) => j.task === t.id && j.flow === f.key && busy(j)) ? 'run' : 'dim'}"></span>${narrowTitle(t.name, 'grow')}`, 'cardrow ' + (f.task === t.id ? 'current' : ''), t.id, t.goal)).join('')}</div>
+ <div class="railgroup"><div class="sectiontitle"><span>独立窗口　${f.members.reduce((a, n) => a + matching(n).length, 0)} 个</span>${ib('layout', 'windows', '管理独立窗口')}</div>
+ ${f.members
+   .map((n) => {
+     const a = matching(n, f),
+       z = openFor(n) || a[0],
+       w = z && store.windows[z.id]
+     return btn(
+       'show',
+       av(n, 'sm') +
+         narrowTitle(n.name, 'grow') +
+         `<span class="wt">${z ? icon(w.follow ? 'follow' : 'pin', 13) + '屏 ' + (z.screen + 1) + (a.length > 1 ? ' · ' + a.length : '') : icon('pop', 14)}</span>`,
+       'rperson ' + (n === selected() ? 'sel' : ''),
+       n.id,
+       z ? '定位 ' + n.name + ' · ' + (w.follow ? '跟随画布' : '固定会话') : '独立打开 ' + n.name,
+     )
+   })
+   .join('')}</div><div class="spacer"></div>
+ <div class="screens"><button class="monitor-info wide" data-act="layout">${icon('screen2', 16)}<span class="grow" style="text-align:left">${hw.screens.length} 块显示器</span>${icon('right', 14)}</button>
+ <div class="minis">${hw.screens
+   .map(
+     (m, i) =>
+       `<button data-act="layout" class="mini" title="${screenName(i)} · ${m.w} × ${m.h}">${hw.slots
+         .filter((x) => x.screen === i)
+         .map(
+           (x) =>
+             `<i style="${rectStyle(x.r)};background:${x.id === 'main' ? '#6861d6' : colors(resolve(x.id)?.n)[0]}"></i>`,
+         )
+         .join('')}<span>${i + 1}</span></button>`,
+   )
+   .join('')}</div></div></aside>`
+}
+function card(n) {
+  const r = current(n)
+  return `<div class="block ${selected() === n ? 'sel' : ''} ${connect === n.id ? 'source' : ''}" data-node="${n.id}" data-act="select" data-k="${n.id}" title="单击查看节点，双击打开独立窗口">
+ <div class="btop">${av(n)}<div class="grow"><h3 class="ellipsis">${esc(n.name)}</h3><small>${r.tool}</small></div>${ib(editing ? 'config' : 'launch', editing ? 'settings' : 'pop', editing ? '节点设置' : '在独立窗口打开', n.id)}</div>
+ <div class="bfoot spread">${statusTag(n)}<small>${r.rounds} 轮</small></div>
+ ${editing ? btn('select', icon('plus', 12), 'pinlink', n.id, '拖至其他成员以设置权限') : ''}</div>`
+}
+const kv = (label, value) => `<div class="kv"><span>${label}</span><strong>${esc(value)}</strong></div>`
+function inspector(n) {
+  if (!n) return '<aside class="info"><h2>成员详情</h2><p class="fine">此工作流还没有成员。</p></aside>'
+  const f = flow(),
+    r = current(n),
+    list = pages(n),
+    pos = openFor(n),
+    w = pos && store.windows[pos.id]
+  const people = f.members.filter((m) => allows(n, m))
+  const j = lastJob(r, f.task),
+    updates = (j?.error || j?.answer || j?.text || r.note || taskOf().goal).slice(0, 300)
+  return `<aside class="info">
+ <div class="sectiontitle" style="margin-bottom:0"><h2>成员详情</h2>${btn('config', icon('settings', 15) + '配置', 'ghost compact', n.id)}</div>
+ <div class="row">${av(n, 'lg')}<div class="grow"><div class="person ellipsis">${esc(n.name)}</div><div class="fine">${r.tool} · ${n.lead ? '工头' : '打工仔'}</div></div>${statusTag(n)}</div>
+ <div class="bodycopy fine">${esc(n.job)}</div>
+ ${btn('launch', icon(pos ? 'windows' : 'pop', 16) + (pos ? '定位独立窗口 · 屏 ' + (pos.screen + 1) : '打开独立窗口'), 'primary wide', n.id)}
+ <div class="box"><div class="sectiontitle"><strong>当前会话</strong>${btn('history', '会话 ' + num(r.num) + icon('down', 13), 'textlink', n.id)}</div>
+ ${kv('上下文', n.share ? '跨任务共用' : '每个任务独立')}${kv('对话轮数', r.rounds + ' 轮')}
+ <div class="kv"><span>窗口模式</span>${pos ? btn('pin', icon(w.follow ? 'follow' : 'pin', 13) + (w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'textlink compact', pos.id) : '<strong>默认固定</strong>'}</div>
+ ${btn('handoff', icon('swap', 16) + '新会话接手', 'wide button', n.id)}</div>
+ <div><div class="sectiontitle"><strong>${j ? '最新进展' : '当前目标'}</strong></div><div class="bodycopy fine remark">${esc(updates)}</div></div>
+ <div class="rule"></div>
+ <div><div class="sectiontitle"><strong>允许主动联系</strong><span class="mut">${n.lead ? '全部成员' : people.length + ' 位成员'}</span></div>
+ <div class="people">${people.map((p) => btn('select', `<span style="color:${colors(p)[0]}">${icon(colors(p)[3], 13)}</span>${esc(p.name)}`, 'circlelink', p.id)).join('') || '<small>仅可回复已有请求</small>'}</div></div>
+ <div><div class="sectiontitle"><strong>工作资料</strong>${btn('config', '编辑', 'textlink', n.id)}</div><div class="row fine" style="gap:7px">${icon('folder', 15)}${narrowTitle(n.folder || '未指定目录', 'grow')}<span class="tag">${esc(n.perm)}</span></div>
+ <div class="row fine" style="gap:7px;margin-top:9px">${icon('note', 15)}${narrowTitle(n.docs || '未设置必读资料', 'grow')}</div></div>
+ </aside>`
+}
+function logs() {
+  return records
+    .filter((j) => j.flow === store.work && j.task === flow().task)
+    .reverse()
+    .map(
+      (j) =>
+        `<button class="actline" data-act="record" data-k="${j.id}"><time>${stamp(j)}</time>${av(person(j.node) || {}, 'tiny')}<strong>${esc(person(j.node)?.name)}</strong>${statusTagFor(j)}${narrowTitle(j.error || j.answer || j.text, 'grow')}</button>`,
+    )
+}
+function statusTagFor(j) {
+  const [s, cls] = jobStates[j.status]
+  return `<span class="status ${cls}">${s}</span>`
+}
+function canvas() {
+  const f = flow(),
+    n = selected(),
+    t = taskOf(),
+    history = logs()
+  root.innerHTML = `<div class="work">${rail()}<section class="desk">
+ <header class="bar"><div class="grow"><div class="row"><h1 class="ellipsis">${esc(t.name)}</h1><span class="code">${t.no}</span>${ib('edittask', 'pen', '查看或编辑任务目标')}</div><div class="intro">${narrowTitle(t.goal)}</div></div>
+ <div class="tools">${btn('runtime', icon('settings', 16) + '<span class="optxt">运行设置</span>', 'button', '', '运行设置')}<div class="divider widebar"></div>${btn('layout', icon('screen2', 17) + '<span>布局管理</span>', 'button')}${btn('tile', icon('tiles', 16) + (hw.screens.length > 1 ? '双屏平铺' : '一键平铺'), 'primary')}</div></header>
+ <div class="body"><div class="middle"><section class="area">
+ <div class="toolrow"><div class="row"><h3>协作画布</h3><span class="mut">${f.members.length} 名成员</span></div><div class="row gap6">
+ ${btn('wire', icon('link', 15) + (editing ? '完成连线' : '编辑连线'), editing ? 'minor' : 'button')}${btn('newmember', icon('plus', 15) + '新建 AI', 'button')}</div></div>
+ <div class="board"><svg class="wires"></svg>${f.members.map(card).join('')}${n ? '' : `<div class="welcome">${mark}<h2>先给工作流组个队</h2><p class="fine">工头负责协调，你可以随时和任意成员对话。</p><div class="row">${btn('starter', icon('people', 16) + '创建三人评审组', 'primary')}${btn('newmember', '自己添加', 'button')}</div><small>工头和正确性评委用 Codex，简化评委用 DeepSeek<br>默认只读，发送消息后才会调用模型。</small></div>`}</div>
+ <div class="bottomtools"><div class="zoom">${ib('out', 'minus', '缩小')}${Math.round(zoom * 100)}%${ib('in', 'plus', '放大')}<span class="divider"></span>${ib('fit', 'fit', '整理布局')}</div>
+ <div class="grow"></div>${editing ? `<span class="pill">${connect ? '点选可联系的成员' : '从 + 拖出连线，或依次点击两名成员'}</span>` : `<div class="legend">${icon('two', 17)}双向联系　${icon('arrow', 17)}单向联系 <span class="divider"></span>连线仅表示通信权限</div>`}</div>
+ </section>
+ <section class="activity"><div class="sectiontitle"><div class="row">${icon('time', 16)}<h3>协作动态</h3></div>${btn('logs', '查看记录' + icon('right', 13), 'ghost compact')}</div>${history.slice(0, 3).join('') || '<span class="mut">暂无协作记录</span>'}</section>
+ </div>${inspector(n)}</div></section></div>`
+  $('.board').style.minHeight = f.members.length > 5 ? Math.ceil(f.members.length / 2) * 165 + 'px' : ''
+  draw()
+}
+function draw() {
+  const board = $('.board')
+  if (!board) return
+  const f = flow(),
+    els = $$('.block'),
+    box = {},
+    W = board.clientWidth,
+    H = board.clientHeight,
+    rows = Math.ceil(els.length / 2),
+    count = els.length
+  const points = {
+    1: [[0.5, 0.5]],
+    2: [
+      [0.26, 0.5],
+      [0.74, 0.5],
+    ],
+    3: [
+      [0.5, 0.23],
+      [0.25, 0.76],
+      [0.75, 0.76],
+    ],
+    4: [
+      [0.25, 0.25],
+      [0.75, 0.25],
+      [0.25, 0.75],
+      [0.75, 0.75],
+    ],
+    5: [
+      [0.5, 0.5],
+      [0.245, 0.183],
+      [0.755, 0.183],
+      [0.245, 0.817],
+      [0.755, 0.817],
+    ],
+  }[count]
+  els.forEach((el, i) => {
+    const n = f.members[i],
+      point = points?.[i] || [i % 2 ? 0.75 : 0.25, (Math.floor(i / 2) + 0.5) / rows],
+      w = el.offsetWidth * zoom,
+      h = el.offsetHeight * zoom
+    const x = clamp((n.x ?? point[0]) * W, w / 2 + 10, W - w / 2 - 10),
+      y = clamp((n.y ?? point[1]) * H, h / 2 + 9, H - h / 2 - 9)
+    Object.assign(el.style, {
+      left: x - el.offsetWidth / 2 + 'px',
+      top: y - el.offsetHeight / 2 + 'px',
+      transform: 'scale(' + zoom + ')',
+    })
+    if (editing) $('.pinlink', el).style.left = (x > W / 2 ? 0 : 100) + '%'
+    box[n.id] = { x, y, w, h }
+  })
+  let svg = ''
+  for (const [i, a] of f.members.entries())
+    for (const b of f.members.slice(i + 1)) {
+      const ab = allows(a, b),
+        ba = allows(b, a)
+      if (!ab && !ba) continue
+      let A = box[a.id],
+        B = box[b.id],
+        dx = B.x - A.x,
+        dy = B.y - A.y,
+        hor = Math.abs(dy) < A.h * 0.9 || Math.abs(dx) > Math.abs(dy) * 2.4,
+        sx = Math.sign(dx) || 1,
+        sy = Math.sign(dy) || 1
+      const x1 = A.x + (hor ? (sx * A.w) / 2 : a.lead && Math.abs(dx) > 55 ? A.w * 0.25 * sx : 0),
+        y1 = A.y + (hor ? 0 : (sy * A.h) / 2),
+        x2 = B.x - (hor ? (sx * B.w) / 2 : b.lead && Math.abs(dx) > 55 ? B.w * 0.25 * sx : 0),
+        y2 = B.y - (hor ? 0 : (sy * B.h) / 2)
+      const mx = (x1 + x2) / 2,
+        my = (y1 + y2) / 2,
+        d = hor
+          ? `M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`
+          : `M${x1} ${y1} C${x1} ${my + sy * 15} ${x2} ${my - sy * 15} ${x2} ${y2}`
+      const c = [a.id, b.id].includes(f.selected) ? '#7774e8' : '#95a4bf'
+      const cap = (x, y, dir, on) =>
+        on
+          ? `<path d="M-11 -4.5 -3 0 -11 4.5" transform="translate(${x} ${y}) rotate(${hor ? (dir * sx > 0 ? 0 : 180) : dir * sy * 90})" stroke="${c}" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/>`
+          : `<circle cx="${x}" cy="${y}" r="3.5" fill="white" stroke="${c}" stroke-width="1.5"/>`
+      svg += `<path d="${d}" fill="none" stroke="${c}" stroke-width="1.8"/>${cap(x1, y1, -1, ba)}${cap(x2, y2, 1, ab)}<path data-act="edge" class="edge" data-k="${a.id}:${b.id}" d="${d}" fill="none" stroke-width="18" stroke="transparent"><title>查看通信权限</title></path>`
+    }
+  if (drag?.wire)
+    svg += `<path d="M${drag.start} L${drag.end}" fill="none" stroke="#5b57df" stroke-dasharray="6 4" stroke-width="2"/>`
+  $('.wires').innerHTML = svg
+}
+function readable(j) {
+  if (j.source === '协作回传') {
+    try {
+      return JSON.parse(j.text)
+        .map((r) => r.name + ' · ' + r.reply)
+        .join('\n\n')
+    } catch {}
+  }
+  return j.text
+}
+function transcript({ n, t, r, f, old }) {
+  const jobs = sessionJobs(r, t.id)
+  const head = `<div class="box"><strong>${esc(t.name)}</strong><div class="fine remark">${esc(t.goal)}</div>
+ ${r.note ? '<div class="rule"></div><strong>交接摘要</strong><div class="fine remark">' + esc(r.note) + '</div>' : ''}
+ ${n.share ? '<small>共用上下文，当前只显示本任务的消息。</small>' : ''}</div>`
+  if (!jobs.length)
+    return (
+      head +
+      `<div class="reply">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}</div><div class="prose">${esc(n.job)}</div>
+ <div class="fine">${n.lead ? '告诉我你想讨论的事，需要时可以指定同事一起参与。' : '可以直接发消息给我，或让工头安排工作。'}</div></div></div>`
+    )
+  return (
+    head +
+    jobs
+      .map((j) => {
+        const peers = records.filter((x) => x.chain === j.chain && x.node !== n.id)
+        const refs = [...new Set(peers.map((x) => x.node))].map((k) => person(k, f)).filter(Boolean)
+        let body = esc(j.answer)
+        if (j.answer.startsWith('\x60\x60\x60agp')) {
+          try {
+            body = JSON.parse(j.answer.slice(6, -3).trim())
+              .send.map((x) => '→ ' + esc(person(x.to, f)?.name || x.to) + '\n' + esc(x.message))
+              .join('\n\n')
+          } catch {}
+        }
+        const forward =
+          !old && j.status === 'done' && f.members.some((m) => allows(n, m))
+            ? btn('forward', '转给同事', 'textlink compact', j.id)
+            : ''
+        const links = refs.length
+          ? `<div class="people">${refs.map((m) => btn('show', icon('pop', 13) + esc(m.name), 'circlelink', m.id)).join('')}</div>`
+          : ''
+        return `<div class="human"><small>${esc(j.source)} · ${stamp(j)}</small><div class="bubble">${esc(readable(j))}</div></div>
+ <div class="reply">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(j)}${btn('record', '详情', 'textlink compact', j.id)}${forward}</div>
+ <div class="prose">${body || (!j.error ? '等待回复…' : '')}</div>${j.error ? '<div class="err">' + esc(j.error) + '</div>' : ''}${links}</div></div>`
+      })
+      .join('')
+  )
+}
+const draftKey = (c) => [id, c.t.id, c.r.sid].join('-')
+function chat() {
+  const c = resolve(id)
+  if (!c) {
+    root.innerHTML = ''
+    return
+  }
+  const { n, t, r, w, f, old } = c,
+    active = f.task === t.id && f.key === store.work,
+    location = slot(id)
+  const activeJob = lastJob(r),
+    working = busy(activeJob),
+    auto = autoTalk[draftKey(c)] ?? true
+  const draft = userText[draftKey(c)] || ''
+  const previous = $('.chatlog'),
+    bottom = previous ? previous.scrollHeight - previous.clientHeight - previous.scrollTop : 0
+  const focused = document.activeElement === $('#say'),
+    cursor = $('#say')?.selectionStart
+  const newTopic = htmlKey !== draftKey(c)
+  htmlKey = draftKey(c)
+  post('caption', {
+    caption:
+      n.name +
+      '   /   ' +
+      t.name +
+      '   ·   ' +
+      r.tool +
+      '   ·   ' +
+      (old ? '只读' : w.follow ? '跟随画布' : '固定'),
+  })
+  root.innerHTML = `<section class="chat">
+ <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="optional">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</div></div>
+ <div class="tools">${btn('pin', icon(old ? 'lock' : w.follow ? 'follow' : 'pin', 15) + (old ? '已归档' : w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'minor', id)}
+ <span class="divider"></span>${btn('move', icon('screen', 16) + '屏 ' + ((location?.screen ?? 0) + 1), 'ghost pos', id, '移至其他显示器')}${ib('back', 'graph', '定位主画布') + ib('context', 'settings', '节点资料与会话设置', n.id)}</div></header>
+ <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${r.rounds} 轮</span><div class="grow"></div>
+ ${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
+ ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle('本窗已固定，画布正在查看「' + taskOf().name + '」')} ${f.key === store.work ? btn('sync', '切到画布任务') : ''}</div>` : ''}
+ <div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${old ? '会话存档' : '本次讨论'}</div>${transcript(c)}</div></div>
+ ${
+   old
+     ? `<div class="row archived">${icon('lock', 16)} 旧会话仅供查阅　${btn('openLatest', '另开当前会话', 'button compact')}</div>`
+     : `<div class="compose"><div class="write"><textarea id="say" maxlength="24000" placeholder="给${esc(n.name)}发消息…" aria-label="输入消息">${esc(draft)}</textarea>
+ <div class="row">${btn('context', icon('folder', 15) + '工作资料', 'ghost', n.id)}<span class="grow"></span><label class="chk"><input type="checkbox" id="auto" ${auto ? 'checked' : ''}>允许协作</label>
+ ${working ? btn('stop', '停止协作', 'stop button', activeJob.chain) : btn('send', icon('send', 18), 'primary send', '', '发送消息')}</div></div>
+ <div class="dockhint">${working ? '此会话正在运行 · 停止会中断本次关联的所有成员' : auto ? '可联系授权成员 · 最多 12 轮 · Enter 发送' : '仅此 AI 回复 · Enter 发送 · Shift + Enter 换行'}</div></div>`
+ }
+ </section>`
+  const log = $('.chatlog')
+  log.scrollTop = newTopic || bottom < 50 ? log.scrollHeight : previous.scrollTop
+  if (focused && !newTopic && $('#say')) {
+    $('#say').focus()
+    $('#say').setSelectionRange(cursor, cursor)
+  }
+}
+function render() {
+  if (!store) return
+  if (home) {
+    const y = $('.rail')?.scrollTop || 0,
+      top = $('.info')?.scrollTop || 0
+    canvas()
+    $('.rail').scrollTop = y
+    if ($('.info')) $('.info').scrollTop = top
+  } else chat()
+}
+const rectStyle = (v) =>
+  `left:${100 * v[0]}%;top:${100 * v[1]}%;width:${100 * (v[2] - v[0])}%;height:${100 * (v[3] - v[1])}%`
+function createBinding(k, n, f, t, r = current(n, t)) {
+  store.windows[k] = { ...binding(n, f, t), sid: r.sid }
+}
+function launch(n, f, t, force = false, focus = false) {
+  let old = force ? null : focus ? matching(n, f)[0] : openFor(n, f, t)
+  if (old) {
+    post('focus', { id: old.id })
+    return
+  }
+  let k = store.windows[n.id] && slot(n.id) ? uid() : n.id
+  if (store.windows[k] && store.windows[k].flow !== f.key) k = uid()
+  createBinding(k, n, f, t)
+  persist()
+  const count = hw.slots.length - 1,
+    screen = hw.screens.length > 1 && (!n.lead || force) ? 1 : 0
+  const off = (count % 4) * 0.034,
+    l = screen === 0 ? 0.555 - off : 0.06 + off * 2
+  post('place', { slots: [{ id: k, screen, r: [l, 0.06 + off, l + 0.43, 0.915 + off * 0.5] }], id: k })
+}
+function prepare(kind) {
+  const f = flow(),
+    keys = ['main'],
+    wins = copy(store.windows)
+  for (const n of f.members) {
+    let x = openFor(n, f) || matching(n, f).find((y) => !resolve(y.id)?.old),
+      k = x?.id || n.id
+    if (!x && slot(k)) k = uid()
+    if (!x) wins[k] = binding(n, f)
+    if (wins[k].compare) delete wins[k].compare
+    keys.push(k)
+  }
+  const rows = []
+  for (const x of hw.slots) {
+    if (!keys.includes(x.id) && wins[x.id]) keys.push(x.id)
+    if (wins[x.id]?.compare) delete wins[x.id].compare
+  }
+  const add = (id, screen, r) => rows.push({ id, screen, r })
+  function grid(ks, screen, l = 0, cols = 2) {
+    if (!ks.length) return
+    cols = Math.min(cols, ks.length)
+    const nr = Math.ceil(ks.length / cols)
+    ks.forEach((k, i) => {
+      const col = i % cols,
+        row = Math.floor(i / cols),
+        nn = Math.min(cols, ks.length - row * cols)
+      add(k, screen, [l + ((1 - l) * col) / nn, row / nr, l + ((1 - l) * (col + 1)) / nn, (row + 1) / nr])
+    })
+  }
+  if (kind === 'one' || hw.screens.length < 2) {
+    add('main', 0, [0, 0, keys.length > 1 ? 0.5 : 1, 1])
+    grid(keys.slice(1), 0, 0.5, keys.length > 3 ? 2 : 1)
+  } else if (kind === 'focus') {
+    add('main', 0, [0, 0, 1, 1])
+    grid(keys.slice(1), 1, 0, keys.length > 5 ? 3 : 2)
+  } else {
+    const lead = f.members.findIndex((n) => n.lead),
+      work = keys.slice(1)
+    if (lead >= 0) {
+      add('main', 0, [0, 0, 0.61, 1])
+      add(work.splice(lead, 1)[0], 0, [0.61, 0, 1, 1])
+    } else add('main', 0, [0, 0, 1, 1])
+    grid(work, 1, 0, work.length > 4 ? 3 : 2)
+  }
+  return { kind, rows, wins }
+}
+function snapshot() {
+  return { kind: 'live', rows: copy(hw.slots), wins: copy(store.windows) }
+}
+function applyLayout(l) {
+  const target = l.rows.map((s) => copy(s))
+  const missing = target.some((x) => !hw.screens[x.screen])
+  if (missing) {
+    msg('显示器配置已变，请改用「单屏集中」')
+    return
+  }
+  for (const x of target) if (x.id !== 'main' && l.wins[x.id]) store.windows[x.id] = copy(l.wins[x.id])
+  store.last = { flow: store.work, rows: target, wins: copy(store.windows) }
+  persist()
+  dismissModal()
+  post('layout', { id: 'main', slots: target })
+  msg('已应用布局 · ' + target.length + ' 个独立窗口')
+}
+function layoutDialog(l = snapshot()) {
+  layout = l
+  const f = flow()
+  const presets = [
+    ['live', '当前桌面', '读取实际窗口', 'screen'],
+    ['dual', '双屏协作', '画布与工头并排', 'tiles'],
+    ['focus', '主屏专注', '成员集中在副屏', 'windows'],
+    ['one', '单屏集中', '全部召回主屏', 'grid'],
+  ]
+  const header = presets
+    .filter((p) => hw.screens.length > 1 || !['focus', 'dual'].includes(p[0]))
+    .map(([k, title, d, g]) =>
+      btn(
+        'preset',
+        icon(g, 22) +
+          `<span><strong>${title}</strong><small style="display:block;margin-top:3px">${d}</small></span>`,
+        'preset ' + (l.kind === k ? 'on' : ''),
+        k,
+      ),
+    )
+    .join('')
+  const grids = hw.screens
+    .map((m, i) => {
+      const items = l.rows.filter((x) => x.screen === i)
+      return `<div class="monitor"><div class="sectiontitle"><b>屏 ${i + 1} · ${i ? '扩展屏' : '主屏'}</b><small>${m.w} × ${m.h} · ${items.length} 窗口</small></div>
+ <div class="screenbox">${
+   items
+     .map((x) => {
+       const v = l.wins[x.id],
+         n = x.id === 'main' ? { id: 'main', name: '协作画布' } : v && person(v.node, flow(v.flow))
+       if (!n) return ''
+       let label =
+         x.id === 'main' ? '主窗口' : v.follow ? '跟随画布' : taskOf(flow(v.flow), v.task)?.no + ' · 固定'
+       return `<button class="tile ${l.mark === x.id ? 'marked' : ''}" style="${tone(n)};${rectStyle(x.r)}" data-act="exchange" data-k="${x.id}" title="${esc(n.name)} · ${label}">${icon(colors(n)[3], 19)}<span>${esc(n.name)}</span><em>${esc(label)}</em></button>`
+     })
+     .join('') || '<div style="height:100%;display:grid;place-items:center;color:#8d9ab1">无窗口</div>'
+ }</div><div class="stand"></div><div class="base"></div></div>`
+    })
+    .join('')
+  const removed = hw.slots.filter((x) => !l.rows.find((r) => r.id === x.id)).length
+  const named = store.presets.filter((o) => o.flow === f.key)
+  const restore =
+    store.last?.flow === f.key ? btn('restore', icon('time', 14) + '恢复上次应用', 'ghost compact') : ''
+  dialog(
+    '窗口布局',
+    `<div class="presets">${header}</div><div class="displaygrid">${grids}</div>
+ <div class="layfoot"><span class="mut">${l.mark ? '再选一个窗口与它互换位置' : removed ? '将收起 ' + removed + ' 个不在此布局中的窗口，保留会话记录。' : '依次点选两个窗口即可交换位置。仅调整本应用窗口。'}</span>${restore}</div>
+ <div class="sectiontitle"><strong>已保存 · ${esc(f.name)}</strong>${btn('saveLive', icon('save', 15) + '保存当前桌面', 'textlink')}</div>
+ <div class="saved">${named.map((p) => `<div class="layoutrow ${p.key === l.kind ? 'on' : ''}">${icon('windows', 16)}<div class="grow">${narrowTitle(p.name)}<small>${p.rows.length} 个窗口 · ${p.time}</small></div>${btn('load', p.key === l.kind ? '已选中' : '预览', 'textlink', p.key)}${ib('removePreset', 'close', '移除这个布局', p.key)}</div>`).join('') || '<span class="mut">手动拖好各个窗口后，可保存位置、大小和会话绑定。</span>'}</div>`,
+    `${btn('savePlan', '另存预览布局', 'button')}<div class="grow"></div>${btn('close', '取消', 'ghost')}${btn('applyLayout', '应用布局 · ' + l.rows.length + ' 窗口', 'primary')}`,
+    'wlayout',
+  )
+}
+function saveLayout(actual) {
+  const draft = actual ? snapshot() : copy(layout)
+  form(
+    actual ? '保存当前桌面' : '另存预览布局',
+    field('布局名称', 'name', flow().name + ' · 布局 ' + (store.presets.length + 1)) +
+      `<div class="fine">将保存 ${draft.rows.length} 个窗口的位置、大小与会话绑定。对话内容仍留在各自的会话中。</div>`,
+    '保存',
+    (v) => {
+      if (!v.name.trim()) return msg('请输入布局名称')
+      let key = uid(),
+        picked = {
+          key,
+          flow: store.work,
+          name: v.name.trim(),
+          time: new Date().toLocaleString('zh-CN', { hour12: false }),
+          rows: draft.rows,
+          wins: draft.wins,
+        }
+      store.presets.push(picked)
+      persist()
+      layoutDialog({ ...copy(picked), kind: key })
+      msg('布局已保存')
+    },
+  )
+}
+function dismissModal() {
+  overlay.innerHTML = ''
+  overlay.className = ''
+  root.inert = false
+  view = 'none'
+  sheet = null
+}
+function dialog(title, body, foot = '', cls = '') {
+  notice.textContent = ''
+  root.inert = true
+  view = title
+  overlay.className = ''
+  overlay.innerHTML = `<section class="modal ${cls}" role="dialog" aria-label="${esc(title)}"><div class="mtop"><h2 class="grow">${esc(title)}</h2>${ib('close', 'close', '关闭')}</div><div class="mcontent">${body}</div>${foot ? '<div class="mfoot">' + foot + '</div>' : ''}</section>`
+}
+function form(title, body, label, fn) {
+  dialog(title, body, btn('close', '取消', 'ghost') + btn('confirm', label, 'primary'))
+  sheet = fn
+}
+function menu(anchor, body) {
+  const r = anchor.getBoundingClientRect()
+  root.inert = true
+  view = 'menu'
+  overlay.className = 'menu'
+  overlay.innerHTML = '<div class="popup">' + body + '</div>'
+  const el = $('.popup')
+  el.style.left = clamp(r.left - 2, 10, innerWidth - el.offsetWidth - 10) + 'px'
+  el.style.top = clamp(r.bottom + 7, 10, innerHeight - el.offsetHeight - 10) + 'px'
+}
+const opt = (a, label, desc, k, on, g = '') =>
+  btn(
+    a,
+    (g ? icon(g, 16) : '') +
+      `<span class="grow">${esc(label)}${desc ? '<small>' + esc(desc) + '</small>' : ''}</span>` +
+      (on ? icon('check', 15) : ''),
+    'opt ' + (on ? 'active' : ''),
+    k,
+  )
+const field = (label, k, v = '', rows = 0, ph = '') =>
+  `<label class="field">${esc(label)}${rows ? `<textarea rows="${rows}" name="${k}" maxlength="24000" placeholder="${esc(ph)}">${esc(v)}</textarea>` : `<input name="${k}" maxlength="${k === 'name' ? 32 : 1024}" value="${esc(v)}" placeholder="${esc(ph)}">`}</label>`
+const select = (label, k, v, opts) =>
+  `<label class="field">${esc(label)}<select name="${k}">${opts.map((o) => `<option ${v === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`
+const tick = (k, t, on, disabled = false) =>
+  `<label class="chk"><input type="checkbox" name="${k}" ${on ? 'checked' : ''} ${disabled ? 'disabled' : ''}>${esc(t)}</label>`
+function readInputs() {
+  const out = {}
+  for (const e of $$('[name]', overlay)) out[e.name] = e.type === 'checkbox' ? e.checked : e.value.trim()
+  return out
+}
+function getContext(k) {
+  if (!home) return resolve(id)
+  const n = person(k),
+    t = taskOf(),
+    f = flow()
+  return { n, t, f, r: current(n), list: pages(n), old: false }
+}
+function switchWindow(wid, f, member, t, r, follow = false) {
+  store.windows[wid] = { flow: f.key, node: member.id, task: t.id, sid: r.sid, follow }
+  dismissModal()
+  save()
+}
+function chooseTask(k) {
+  if (!taskOf(flow(), k)) return
+  flow().task = k
+  editing = false
+  connect = ''
+  dismissModal()
+  save()
+}
+function bindMenu(target, k) {
+  const c = resolve(k)
+  if (!c) return
+  const { f, t, w, old } = c
+  menu(
+    target,
+    `<div class="fine">此窗口 · ${esc(c.n.name)}</div>` +
+      opt('fixed', '固定当前会话', '保留「' + t.name + '」，不随主画布切换', k, !w.follow, 'pin') +
+      opt('follow', '跟随画布', '随此工作流切换到对应任务的最新会话', k, w.follow, 'follow') +
+      (old ? '<div class="fine">跟随后将离开只读存档</div>' : '') +
+      '<div class="rule"></div>' +
+      opt('windowsFor', '在另一窗口打开其他任务', '当前窗口保持原样', k, false, 'pop'),
+  )
+}
+function topics(target, k, newWin) {
+  const c = resolve(k)
+  if (!c) return
+  const { t, f, n } = c
+  menu(
+    target,
+    `<div class="fine">${newWin ? '另开独立窗口' : '切换任务并固定此窗口'} · ${esc(n.name)}</div>` +
+      f.tasks
+        .map((x) =>
+          opt(
+            newWin ? 'otherWin' : 'goTopic',
+            x.name,
+            (n.share ? '共用' : '独立') +
+              '会话 ' +
+              num(current(n, x.id).num) +
+              ' · ' +
+              current(n, x.id).rounds +
+              ' 轮',
+            k + ':' + x.id,
+            x === t,
+            'task',
+          ),
+        )
+        .join('') +
+      (newWin
+        ? ''
+        : '<div class="rule"></div>' +
+          opt('windowsFor', '另开一个任务窗口', '同一成员可同时查看两项任务', k, false, 'windows')),
+  )
+}
+function archive(target, k) {
+  const c = getContext(k)
+  if (!c) return
+  let { n, list, r } = c
+  const rows = list
+    .slice()
+    .reverse()
+    .map((rec, i) =>
+      opt(
+        'viewRec',
+        '会话 ' + num(rec.num) + ' · ' + rec.tool + ' · ' + rec.rounds + ' 轮',
+        i ? '已归档 · 只读查看' : '当前 · 可继续对话',
+        n.id + ':' + rec.sid,
+        rec.sid === r.sid,
+        i ? 'lock' : 'msg',
+      ),
+    )
+    .join('')
+  menu(
+    target,
+    `<div class="fine">${esc(n.name)} · 会话历史</div>` +
+      rows +
+      '<div class="rule"></div>' +
+      opt('handoff', '新会话接手', '保留原节点、工作资料与通信权限', n.id, false, 'swap'),
+  )
+}
+function transfer(k) {
+  const c = getContext(k)
+  if (!c) return
+  const { n, f, t } = c,
+    r = current(n, t.id),
+    sid = r.sid
+  if (busy(lastJob(r))) return msg('请先停止本次协作再交接')
+  const last = sessionJobs(r, t.id)
+    .filter((j) => j.status === 'done')
+    .at(-1)
+  const value = [t.name + ' · ' + t.goal, r.note, last?.text, last?.answer]
+    .filter(Boolean)
+    .join('\n')
+    .slice(-12000)
+  form(
+    '新会话接手 · ' + n.name,
+    `<div class="rowswitch"><div class="box"><span class="fine">会话 ${num(r.num)} · 当前</span><h3>${esc(r.tool)}　${r.rounds} 轮</h3></div>${icon('arrow', 20)}<div class="shade">${select('会话 ' + num(r.num + 1) + ' · 接手工具', 'tool', r.tool, ['Codex', 'DeepSeek'])}</div></div>
+ <div class="row fine">${icon('graph', 17)} 保留节点、职责、目录权限、必读资料及原有连线</div>
+ ${field('交接摘要 · 可修改', 'note', value, 5)}
+ <div class="fine remark">${n.share ? '这是跨任务共用会话，接手会影响该成员的所有任务。' : '只交接「' + esc(t.name) + '」的会话。'}新会话只带入任务目标、配置和摘要，不自动重派旧任务。</div>
+ <div class="fine row">${icon('lock', 15)} 旧会话只读保留，确认后新旧会话分窗对照。</div>`,
+    '确认接手并对照',
+    (v) => {
+      if (!v.note) return msg('请先填写交接摘要')
+      const team = flow(f.key),
+        member = team && person(n.id, team)
+      if (!member || current(member, t.id).sid !== sid) {
+        dismissModal()
+        return msg('该成员的会话已变化，请重新核对')
+      }
+      const list = pages(member, t.id),
+        next = { sid: uid(), num: list.length + 1, tool: v.tool, rounds: 0, note: v.note, origin: t.id }
+      const win = home ? openFor(member, team, t.id)?.id : id
+      const original = win && slot(win)
+      const key = win || uid(),
+        prior = uid(),
+        screen = original?.screen ?? (hw.screens.length > 1 ? 1 : 0)
+      const whole = original ? copy(original.r) : [0.05, 0.08, 0.95, 0.92]
+      const oldWin = store.windows[key]
+      const pair = { a: prior, b: key, screen, whole }
+      list.push(next)
+      createBinding(prior, member, team, t.id, r)
+      createBinding(key, member, team, t.id, next)
+      store.windows[key].follow = !!oldWin?.follow
+      store.windows[prior].compare = pair
+      store.windows[key].compare = pair
+      let [l, u, right, b] = whole,
+        mid = (l + right) / 2
+      const screenArea = hw.screens[screen]
+      let regions = [
+        [l, u, mid, b],
+        [mid, u, right, b],
+      ]
+      if ((right - l) * screenArea.w < 840) {
+        if ((b - u) * screenArea.h >= 880)
+          regions = [
+            [l, u, right, (u + b) / 2],
+            [l, (u + b) / 2, right, b],
+          ]
+        else
+          regions = [
+            [0.01, 0.08, 0.5, 0.94],
+            [0.5, 0.08, 0.99, 0.94],
+          ]
+      }
+      dismissModal()
+      save()
+      post('place', {
+        id: key,
+        slots: [
+          { id: prior, screen, r: regions[0] },
+          { id: key, screen, r: regions[1] },
+        ],
+      })
+    },
+  )
+}
+function finishPair() {
+  const p = store.windows[id]?.compare
+  if (!p) return
+  if (store.windows[p.a]) delete store.windows[p.a].compare
+  if (store.windows[p.b]) delete store.windows[p.b].compare
+  save()
+  post('place', { id: p.b, slots: [{ id: p.b, screen: p.screen, r: p.whole }] })
+  post('close', { id: p.a })
+}
+function configure(n = null) {
+  const f = flow(),
+    lead = n ? n.lead : !f.members.length
+  const tool = n ? current(n).tool : 'Codex'
+  form(
+    n ? '节点配置 · ' + n.name : '新建 AI 成员',
+    `<div class="two">${field('成员名称', 'name', n?.name || '', 0, '例如 性能评委')}${select(n ? '新任务默认工具' : '运行工具', 'tool', n?.tool || tool, ['Codex', 'DeepSeek'])}</div>
+ ${n ? `<div class="row fine">当前会话使用 ${tool}${btn('handoff', '换工具并交接', 'textlink', n.id)}</div>` : ''}
+ <div class="two">${select('身份', 'role', lead ? '工头' : '打工仔', ['工头', '打工仔'])}${select('会话范围', 'scope', (n?.share ?? lead) ? '跨任务共用' : '每个任务独立', ['跨任务共用', '每个任务独立'])}</div>
+ ${field('工作定位', 'job', n?.job || '', 2, '职责、交付内容和停止条件')}
+ <div class="two">${field('工作目录', 'folder', n?.folder ?? '', 0, '留空使用独立空目录')}${select('目录权限', 'perm', n?.perm || '只读', ['只读', '允许写入'])}</div>
+ <div class="row">${btn('directory', icon('folder', 14) + '选择目录', 'button compact')}<small>使用工具自身的权限模式。更换目录或权限后需开新会话。</small></div>
+ ${field('必读资料 · 发送给模型', 'docs', n?.docs || '', 2, '工作目录内的 UTF-8 文本，每行一条路径，合计不超过 96 KB')}
+ <div class="field">允许主动联系<div id="all" class="fine">工头可联系当前工作流的所有 AI。</div>
+ <div class="checks">${
+   f.members
+     .filter((x) => x !== n)
+     .map((x) => tick(x.id, x.name, n ? n.to.includes(x.id) : x.lead))
+     .join('') || '<small>暂无其他成员</small>'
+ }</div></div>
+ <small>切换会话范围会保留原来的历史，固定窗口仍显示原会话。</small>`,
+    n ? '保存配置' : '创建成员',
+    (v) => {
+      if (!v.name || !v.job) return msg('请填写名称和工作定位')
+      const team = flow(f.key)
+      if (team.members.some((x) => x.id !== n?.id && x.name === v.name)) return msg('已存在同名成员')
+      const rec = {
+        name: v.name,
+        tool: v.tool,
+        lead: v.role === '工头',
+        share: v.scope === '跨任务共用',
+        job: v.job,
+        folder: v.folder,
+        perm: v.perm,
+        docs: v.docs,
+        to: team.members.filter((x) => v[x.id]).map((x) => x.id),
+      }
+      if (n) {
+        Object.assign(person(n.id, team), rec)
+        for (const run of Object.values(n.runs).flat()) if (!lastJob(run) && !run.note) run.tool = v.tool
+      } else {
+        const next = {
+          ...rec,
+          id: uid(),
+          runs: {},
+          color: ['qa', 'lean', 'dev', 'check'][team.members.length % 4],
+        }
+        team.members.push(next)
+        team.selected = next.id
+        team.members.forEach((o) => {
+          delete o.x
+          delete o.y
+        })
+      }
+      editing = false
+      connect = ''
+      dismissModal()
+      save()
+    },
+  )
+  const role = $('[name=role]')
+  function change() {
+    const all = role.value === '工头'
+    $('#all').hidden = !all
+    $('.checks').style.display = all ? 'none' : 'flex'
+  }
+  role.onchange = () => {
+    $('[name=scope]').value = role.value === '工头' ? '跨任务共用' : '每个任务独立'
+    change()
+  }
+  change()
+}
+function editGroup(type, create) {
+  const group = type === 'flow',
+    kind = group ? '工作流' : '任务',
+    obj = create ? null : group ? flow() : taskOf()
+  form(
+    (create ? '新建' : '编辑') + kind,
+    field(kind + '名称', 'name', obj?.name) +
+      field(kind + '目标', 'goal', obj?.goal || '', 4, '说明目标、约束和希望获得的结果') +
+      (group
+        ? '<small>工作流保存团队成员和通信关系，可包含多项任务。</small>'
+        : '<small>使用当前工作流的成员配置。固定窗口保留原任务，跟随窗口自动切换。</small>'),
+    create ? '创建' : '保存',
+    (v) => {
+      if (!v.name || !v.goal) return msg('请填写名称和目标')
+      if (!create) Object.assign(obj, v)
+      else if (group) {
+        const key = uid()
+        store.flows.push({
+          key,
+          ...v,
+          task: 'initial',
+          members: [],
+          tasks: [{ id: 'initial', name: '初始讨论', no: 'T-001', goal: v.goal }],
+        })
+        store.work = key
+      } else {
+        const f = flow(),
+          t = { ...v, id: uid(), no: 'T-' + String(f.tasks.length + 1).padStart(3, '0') }
+        f.tasks.unshift(t)
+        f.task = t.id
+      }
+      editing = false
+      connect = ''
+      dismissModal()
+      save()
+    },
+  )
+}
+function edge(a, b) {
+  if (!a || !b || a.id === b.id) return
+  form(
+    '通信权限',
+    `<div class="stack">${tick('a', a.name + ' 可主动联系 ' + b.name, allows(a, b), a.lead)}${tick('b', b.name + ' 可主动联系 ' + a.name, allows(b, a), b.lead)}</div>
+ <div class="fine">工头默认可以联系全部成员。收到消息的成员可以回复原请求，连线不触发任务执行。</div>`,
+    '保存权限',
+    (v) => {
+      for (const [p, o, on] of [
+        [a, b, v.a],
+        [b, a, v.b],
+      ]) {
+        const from = person(p.id)
+        if (!from.lead) from.to = [...from.to.filter((x) => x !== o.id), ...(on ? [o.id] : [])]
+      }
+      connect = ''
+      dismissModal()
+      save()
+    },
+  )
+}
+function compactInfo(n) {
+  dialog('成员详情 · ' + n.name, inspector(n).replace('class="info"', 'class="stack"'))
+}
+function doSend() {
+  const c = resolve(id),
+    text = $('#say')?.value.trim()
+  if (!text || c.old) return
+  if (busy(lastJob(c.r))) return msg('此会话正忙')
+  command('send', {
+    flow: c.f.key,
+    node: c.n.id,
+    task: c.t.id,
+    sid: c.r.sid,
+    text,
+    rev: revision,
+    auto: $('#auto').checked,
+    draft: draftKey(c),
+  })
+}
+function forwardToPeers(c, job) {
+  if (c.old || busy(lastJob(c.r))) return msg('请先结束当前协作')
+  const peers = c.f.members.filter((m) => allows(c.n, m))
+  form(
+    '转给同事',
+    `<div class="checks">${peers.map((x) => tick(x.id, x.name, false)).join('')}</div>
+ ${field('交给他们的内容', 'text', '请独立评审以下内容，说明建议和理由。\n\n' + job.answer.slice(0, 22000), 8)}
+ <small>仅发送上面的内容和各自的工作资料。全部完成后，由${esc(c.n.name)}在本会话汇总，本次不再转派。</small>`,
+    '发送并汇总',
+    (v) => {
+      const targets = peers.filter((x) => v[x.id]).map((x) => x.id)
+      if (!targets.length || targets.length > 6 || !v.text) return msg('请填写内容并选择 1 至 6 位同事')
+      command('send', {
+        flow: c.f.key,
+        node: c.n.id,
+        task: c.t.id,
+        sid: c.r.sid,
+        rev: revision,
+        auto: false,
+        targets,
+        text: v.text,
+      })
+      dismissModal()
+    },
+  )
+}
+function showRecord(k) {
+  const j = records.find((j) => j.id === k)
+  if (!j) return
+  const f = flow(j.flow),
+    n = person(j.node, f),
+    t = taskOf(f, j.task)
+  dialog(
+    n.name + ' · ' + jobStates[j.status][0],
+    `<div class="box">${kv('任务', t.name)}${kv('消息来自', j.source)}${kv('工具', j.tool)}${kv('会话', j.provider || '尚未建立')}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(j))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
+    (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
+      btn('openRecord', '打开对应会话', 'primary', j.id),
+  )
+}
+function context() {
+  const { n, t, f } = resolve(id)
+  dialog(
+    '工作资料 · ' + n.name,
+    `<div class="box">${kv('任务', t.name)}${kv('会话范围', n.share ? '跨任务共用' : '每个任务独立')}${kv('目录', n.folder + ' · ' + n.perm)}</div>
+ <div><strong>工作定位</strong><p class="bodycopy">${esc(n.job)}</p></div><div><strong>必读资料</strong><p class="bodycopy">${esc(n.docs || '未设置')}</p></div>
+ <div><strong>允许主动联系</strong><p class="bodycopy">${esc(
+   f.members
+     .filter((o) => allows(n, o))
+     .map((x) => x.name)
+     .join('、') || '仅可回复原请求',
+ )}</p></div>`,
+    btn('close', '关闭', 'button') + btn('back', '打开主画布', 'primary'),
+  )
+}
+function moveMenu(target) {
+  const here = slot(id)
+  menu(
+    target,
+    '<div class="fine">移动当前窗口</div>' +
+      hw.screens
+        .map((m) =>
+          opt('shift', screenName(m.index), m.w + ' × ' + m.h, m.index, m.index === here?.screen, 'screen'),
+        )
+        .join('') +
+      '<div class="rule"></div>' +
+      opt('leftHalf', '贴靠当前屏幕左半边', '', '', false, 'tiles') +
+      opt('rightHalf', '贴靠当前屏幕右半边', '', '', false, 'tiles'),
+  )
+}
+function action(el) {
+  const a = el.dataset.act,
+    k = el.dataset.k || '',
+    f = flow(),
+    n = person(k),
+    ctx = home ? null : resolve(id)
+  const [l, m] = k.split(':')
+  switch (a) {
+    case 'starter':
+      starter()
+      break
+    case 'directory':
+      post('folder')
+      break
+    case 'runtime':
+      runtimes()
+      break
+    case 'record':
+      showRecord(k)
+      break
+    case 'forward':
+      forwardToPeers(
+        ctx,
+        records.find((j) => j.id === k),
+      )
+      break
+    case 'openRecord': {
+      const j = records.find((j) => j.id === k),
+        group = flow(j.flow),
+        member = person(j.node, group)
+      const run = Object.values(member.runs)
+        .flat()
+        .find((r) => r.sid === j.sid)
+      let win = matching(member, group).find((s) => {
+        const c = resolve(s.id)
+        return c.t.id === j.task && c.r.sid === j.sid
+      })?.id
+      if (!win) {
+        win = uid()
+        createBinding(win, member, group, j.task, run)
+        persist()
+      }
+      dismissModal()
+      post('focus', { id: win })
+      break
+    }
+    case 'stop':
+      dismissModal()
+      command('stop', { chain: k })
+      break
+    case 'close':
+      connect = ''
+      dismissModal()
+      render()
+      break
+    case 'confirm':
+      if (sheet) sheet(readInputs())
+      break
+    case 'flows':
+      menu(
+        el,
+        '<div class="fine">工作流</div>' +
+          store.flows
+            .map((x) =>
+              opt(
+                'work',
+                x.name,
+                x.tasks.length + ' 项任务 · ' + x.members.length + ' 位成员',
+                x.key,
+                f === x,
+                'layers',
+              ),
+            )
+            .join('') +
+          '<div class="rule"></div>' +
+          opt('editflow', '编辑工作流目标', '', '', false, 'pen') +
+          opt('newflow', '新建工作流', '', '', false, 'plus'),
+      )
+      break
+    case 'work':
+      store.work = k
+      editing = false
+      connect = ''
+      dismissModal()
+      save()
+      break
+    case 'newtask':
+    case 'edittask':
+    case 'newflow':
+    case 'editflow':
+      editGroup(a.endsWith('task') ? 'task' : 'flow', a.startsWith('new'))
+      break
+    case 'task':
+      chooseTask(k)
+      break
+    case 'select':
+      if (editing) {
+        if (connect && k !== connect) {
+          edge(person(connect), n)
+          return
+        }
+        connect = k === connect ? '' : k
+        render()
+      } else {
+        f.selected = k
+        save()
+        if (innerWidth <= 1040) compactInfo(n)
+      }
+      break
+    case 'config':
+      configure(n)
+      break
+    case 'newmember':
+      configure()
+      break
+    case 'edge':
+      edge(person(l), person(m))
+      break
+    case 'wire':
+      editing = !editing
+      connect = ''
+      render()
+      break
+    case 'in':
+    case 'out':
+      zoom = clamp(zoom + (a === 'in' ? 0.1 : -0.1), 0.7, 1.2)
+      render()
+      break
+    case 'fit':
+      zoom = 1
+      f.members.forEach((o) => {
+        delete o.x
+        delete o.y
+      })
+      save()
+      break
+    case 'logs':
+      dialog('协作动态', logs().join('') || '暂无记录')
+      break
+    case 'show':
+    case 'launch': {
+      const g = home ? f : ctx.f,
+        q = person(k, g),
+        tid = home ? f.task : ctx.t.id
+      if (home && a === 'show' && matching(q).length > 1) {
+        menu(
+          el,
+          '<div class="fine">独立窗口 · ' +
+            esc(q.name) +
+            '</div>' +
+            matching(q)
+              .map((x) => {
+                const r = resolve(x.id)
+                return opt(
+                  'focus',
+                  r.t.name,
+                  '屏 ' + (x.screen + 1) + ' · 会话 ' + num(r.r.num) + (r.old ? ' · 只读' : ''),
+                  x.id,
+                  false,
+                  'windows',
+                )
+              })
+              .join('') +
+            opt('launch', '打开当前任务', '', '' + q.id, false, 'pop'),
+        )
+        return
+      }
+      dismissModal()
+      launch(q, g, tid, false, home && a === 'show')
+      break
+    }
+    case 'focus':
+      dismissModal()
+      post('focus', { id: k })
+      break
+    case 'tile':
+      if (!f.members.length) {
+        msg('请先创建 AI 成员')
+        return
+      }
+      applyLayout(prepare('dual'))
+      break
+    case 'layout':
+      layoutDialog(
+        hw.slots.length === 1 && f.members.length
+          ? prepare(hw.screens.length > 1 ? 'dual' : 'one')
+          : snapshot(),
+      )
+      break
+    case 'preset':
+      layoutDialog(k === 'live' ? snapshot() : prepare(k))
+      break
+    case 'exchange': {
+      const one = layout.rows.find((x) => x.id === layout.mark),
+        two = layout.rows.find((x) => x.id === k)
+      if (!one) layout.mark = k
+      else {
+        ;[one.id, two.id] = [two.id, one.id]
+        delete layout.mark
+      }
+      layoutDialog(layout)
+      break
+    }
+    case 'applyLayout':
+      applyLayout(layout)
+      break
+    case 'restore':
+      applyLayout(store.last)
+      break
+    case 'savePlan':
+    case 'saveLive':
+      saveLayout(a === 'saveLive')
+      break
+    case 'load':
+      layoutDialog({ ...copy(store.presets.find((x) => x.key === k)), kind: k })
+      break
+    case 'removePreset':
+      store.presets = store.presets.filter((x) => x.key !== k)
+      persist()
+      layoutDialog()
+      break
+    case 'context':
+      context()
+      break
+    case 'back':
+      dismissModal()
+      post('focus', { id: 'main' })
+      break
+    case 'move':
+      moveMenu(el)
+      break
+    case 'shift':
+    case 'leftHalf':
+    case 'rightHalf': {
+      const p = copy(slot(id))
+      if (a === 'shift') p.screen = Number(k)
+      else p.r = a === 'leftHalf' ? [0, 0, 0.5, 1] : [0.5, 0, 1, 1]
+      dismissModal()
+      post('place', { id, slots: [p] })
+      break
+    }
+    case 'pin':
+      bindMenu(el, k)
+      break
+    case 'fixed':
+    case 'follow': {
+      const { n, f, r, t } = resolve(k)
+      switchWindow(k, f, n, t, r, a === 'follow')
+      msg(a === 'follow' ? '已跟随此工作流的画布任务' : '已固定「' + t.name + '」')
+      break
+    }
+    case 'topics':
+      topics(el, id, false)
+      break
+    case 'windowsFor':
+      topics(el, k, true)
+      break
+    case 'goTopic':
+    case 'otherWin': {
+      const { n, f } = resolve(l),
+        t = taskOf(f, m)
+      if (a === 'goTopic') switchWindow(l, f, n, t, current(n, m))
+      else {
+        dismissModal()
+        launch(n, f, m)
+      }
+      break
+    }
+    case 'sync':
+      switchWindow(id, ctx.f, ctx.n, taskOf(ctx.f), current(ctx.n, ctx.f.task))
+      break
+    case 'history':
+      archive(el, k)
+      break
+    case 'viewRec': {
+      const c = getContext(l),
+        r = c.list.find((x) => x.sid === m)
+      if (!r) {
+        dismissModal()
+        return
+      }
+      if (home) {
+        const p = matching(c.n).find((x) => resolve(x.id).r.sid === r.sid && resolve(x.id).t === c.t)
+        const who = p?.id || uid()
+        if (!p) {
+          createBinding(who, c.n, c.f, c.t.id, r)
+          persist()
+        }
+        dismissModal()
+        post('focus', { id: who })
+      } else switchWindow(id, c.f, c.n, c.t, r)
+      break
+    }
+    case 'handoff':
+      transfer(k)
+      break
+    case 'latest':
+      switchWindow(id, ctx.f, ctx.n, ctx.t, current(ctx.n, ctx.t.id))
+      break
+    case 'openLatest':
+      launch(ctx.n, ctx.f, ctx.t.id)
+      break
+    case 'finishCompare':
+      finishPair()
+      break
+    case 'send':
+      doSend()
+      break
+  }
+}
+document.addEventListener('click', (e) => {
+  if (ignoreClick && e.detail) {
+    ignoreClick = false
+    return
+  }
+  if (e.target === overlay) {
+    dismissModal()
+    connect = ''
+    render()
+    return
+  }
+  const el = e.target.closest('[data-act]')
+  if (!el) return
+  action(el)
+})
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'auto') autoTalk[draftKey(resolve(id))] = e.target.checked
+})
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'say') userText[draftKey(resolve(id))] = e.target.value
+})
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    dismissModal()
+    editing = false
+    connect = ''
+    render()
+  }
+  if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && e.target.id === 'say') {
+    e.preventDefault()
+    doSend()
+  }
+})
+root.addEventListener('pointerdown', (e) => {
+  ignoreClick = false
+  const el = e.target.closest('.block')
+  if (!el || e.button !== 0 || e.target.closest('.ico')) return
+  const p = $('.board').getBoundingClientRect(),
+    x = e.clientX - p.x,
+    y = e.clientY - p.y
+  drag = {
+    el,
+    n: person(el.dataset.node),
+    wire: editing,
+    pid: e.pointerId,
+    p,
+    x,
+    y,
+    px: el.offsetLeft + el.offsetWidth / 2,
+    py: el.offsetTop + el.offsetHeight / 2,
+    start: x + ' ' + y,
+    end: x + ' ' + y,
+  }
+})
+root.addEventListener('pointermove', (e) => {
+  const d = drag
+  if (!d || e.pointerId !== d.pid || !d.el.isConnected) return
+  const x = e.clientX - d.p.x,
+    y = e.clientY - d.p.y,
+    dx = x - d.x,
+    dy = y - d.y
+  if (!d.active && Math.hypot(dx, dy) < 5) return
+  if (!d.active) {
+    d.active = true
+    d.el.setPointerCapture(e.pointerId)
+    d.el.classList.add('drag')
+  }
+  if (d.wire) d.end = x + ' ' + y
+  else {
+    d.n.x = clamp((d.px + dx) / d.p.width, 0, 1)
+    d.n.y = clamp((d.py + dy) / d.p.height, 0, 1)
+  }
+  draw()
+})
+function drop(e) {
+  const d = drag
+  drag = null
+  if (!d?.active) return
+  d.el.classList.remove('drag')
+  ignoreClick = true
+  setTimeout(() => (ignoreClick = false), 120)
+  if (d.wire) {
+    draw()
+    const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('.block')
+    if (el && e.type === 'pointerup') edge(d.n, person(el.dataset.node))
+  } else persist()
+}
+root.addEventListener('pointerup', drop)
+root.addEventListener('pointercancel', drop)
+let lastTap = { ts: 0, key: '' }
+root.addEventListener('click', (e) => {
+  const card = e.target.closest('.block')
+  if (card && !e.target.closest('.ico') && !editing && !ignoreClick) {
+    const before = lastTap
+    lastTap = { ts: Date.now(), key: card.dataset.node }
+    if (before.key === lastTap.key && lastTap.ts - before.ts < 410) {
+      launch(person(lastTap.key), flow(), flow().task)
+      e.stopPropagation()
+      lastTap.ts = 0
+    }
+  }
+})
+window.addEventListener('resize', () => {
+  draw()
+  if (view === 'menu') dismissModal()
+})
+let composing = false
+document.addEventListener('compositionstart', () => {
+  composing = true
+})
+document.addEventListener('compositionend', () => {
+  composing = false
+})
+function sync(event) {
+  const packet = event.data
+  if (packet.target && packet.target !== id) return
+  if (!packet.kind) {
+    const changed = JSON.stringify(hw) !== JSON.stringify(packet)
+    hw = packet
+    if (!home && store && resolve(id)?.w.compare) {
+      const w = resolve(id).w
+      if (!slot(w.compare.a) || !slot(w.compare.b)) {
+        delete w.compare
+        persist()
+      }
+    }
+    if (changed && !drag && !composing) render()
+    return
+  }
+  switch (packet.kind) {
+    case 'hello':
+      defaults = packet.defaults
+      records = packet.jobs
+      store = packet.board
+      revision = packet.rev
+      if (!store && home) {
+        store = newBoard()
+        persist()
+      }
+      break
+    case 'board':
+      if (packet.rev <= revision && store) return
+      if (view !== 'none') {
+        dismissModal()
+        msg('另一窗口已修改配置，本窗已同步')
+      }
+      store = packet.board
+      revision = packet.rev
+      drag = null
+      break
+    case 'reset':
+      store = packet.board
+      revision = packet.rev
+      dismissModal()
+      msg(packet.message)
+      break
+    case 'folder':
+      if ($('[name=folder]')) $('[name=folder]').value = packet.path
+      return
+    case 'job': {
+      const i = records.findIndex((j) => j.id === packet.job.id)
+      if (i < 0) records.push(packet.job)
+      else records[i] = packet.job
+      if (!home && store && resolve(id)?.r.sid !== packet.job.sid) {
+        countRounds()
+        return
+      }
+      break
+    }
+    case 'sent':
+      if (userText[packet.draft]?.trim() === packet.text) userText[packet.draft] = ''
+      break
+    case 'error':
+      msg(packet.message)
+      return
+  }
+  if (home) post('activity', { busy: records.some(busy) })
+  if (store && !drag && !composing) {
+    countRounds()
+    render()
+  }
+}
+if (bridge) {
+  bridge.addEventListener('message', sync)
+  post('ready')
+  command('hello')
+}

@@ -1,0 +1,211 @@
+"""One child process per live turn. Only accept correlated completion events."""
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+
+HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+
+def detect():
+    return {
+        'codex': os.getenv('AGP_CODEX') or shutil.which('codex.exe') or shutil.which('codex') or '',
+        'dsh': os.getenv('AGP_DSH') or shutil.which('dsh') or '',
+        'model': 'deepseek-v4-flash',
+        'codexModel': '',
+    }
+
+
+class Peer:
+    def __init__(self, args, cwd, env, stop):
+        self.stop, self.serial = stop, 0
+        self.inbox, self.early = queue.Queue(), []
+        self.proc = subprocess.Popen(
+            args, cwd=cwd, env=env, creationflags=HIDDEN,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                try:
+                    message = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(message, dict):
+                    self.inbox.put(message)
+        finally:
+            self.inbox.put(None)
+
+    def _next(self, deadline):
+        while not self.stop.is_set():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('等待运行时超时，请核对会话后再试')
+            try:
+                item = self.inbox.get(timeout=.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                raise RuntimeError('运行时已退出，请检查工具路径、登录状态与版本')
+            if 'method' in item and 'id' in item:
+                raise RuntimeError('工具请求授权或人工输入，已停止，未批准 · ' + item['method'])
+            return item
+        raise InterruptedError('已停止')
+
+    def call(self, method, params, notify=False):
+        if self.stop.is_set():
+            raise InterruptedError('已停止')
+        data = dict(jsonrpc='2.0', method=method, params=params)
+        if not notify:
+            self.serial += 1
+            data['id'] = self.serial
+        self.proc.stdin.write((json.dumps(data) + '\n').encode())
+        self.proc.stdin.flush()
+        if notify:
+            return
+        deadline = time.monotonic() + 90
+        while True:
+            packet = self._next(deadline)
+            if packet.get('id') == self.serial:
+                if 'error' in packet:
+                    raise RuntimeError(method + ' · ' + str(packet['error'].get('message'))[:500])
+                return packet['result']
+            self.early.append(packet)
+
+    def events(self):
+        yield from self.early
+        self.early.clear()
+        deadline = time.monotonic() + 3600
+        while True:
+            yield self._next(deadline)
+
+    def close(self, completed):
+        p = self.proc
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(5 if completed else .4)
+        except subprocess.TimeoutExpired:
+            if os.name == 'nt' and p.poll() is None:
+                subprocess.run(['taskkill.exe', '/PID', str(p.pid), '/T', '/F'],
+                               capture_output=True, creationflags=HIDDEN)
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        p.stdout.close()
+
+
+def codex(peer, cwd, mode, model, session, prompt, track, progress):
+    peer.call('initialize', {'clientInfo': {'name': 'agent_group_pilot',
+                                           'title': 'AgentGroupPilot', 'version': '0.1.0'}})
+    peer.call('initialized', {}, notify=True)
+    options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
+    if model:
+        options['model'] = model
+    if session:
+        options['threadId'] = session
+    result = peer.call('thread/resume' if session else 'thread/start', options)
+    expected = 'workspaceWrite' if mode == 'workspace-write' else 'readOnly'
+    reported = (result.get('sandbox') or {}).get('type')
+    if reported != expected:
+        raise RuntimeError(f'Codex 返回权限 {reported}，与所选的 {mode} 不符，未发送。请检查本机权限设置。')
+    thread = result['thread']['id']
+    if session and thread != session:
+        raise RuntimeError('恢复的 Codex 会话不匹配')
+    track(thread, '')
+    turn = peer.call('turn/start', {'threadId': thread, 'input': [
+        {'type': 'text', 'text': prompt}]})['turn']['id']
+    track(thread, turn)
+    answer = partial = ''
+    for packet in peer.events():
+        method, data = packet.get('method'), packet.get('params') or {}
+        if data.get('threadId') != thread:
+            continue
+        if method == 'turn/completed' and data['turn']['id'] == turn:
+            end = data['turn']
+            if end['status'] != 'completed':
+                error = (end.get('error') or {}).get('message', end['status'])
+                raise RuntimeError('Codex · ' + str(error)[:500])
+            return answer
+        if data.get('turnId') != turn:
+            continue
+        if method == 'item/agentMessage/delta':
+            partial += data['delta']
+            progress(partial)
+        if method == 'item/completed' and data['item']['type'] == 'agentMessage':
+            item = data['item']
+            if item.get('phase') in ('final_answer', None):
+                answer = item['text']
+            partial = ''
+
+
+def deepseek(peer, cwd, mode, model, session, prompt, track, progress):
+    peer.call('initialize', dict(cwd=cwd, provider='deepseek-official', model=model,
+                                 approvalRequests=True, permissionMode=mode))
+    sid = session or 'session-' + uuid.uuid4().hex
+    if session:
+        peer.call('session/resume', dict(sessionId=sid, permissionMode=mode))
+    # Preserve permission notifications from resume, ignore historical turns until our inbox receipt.
+    message = peer.call('session/prompt', dict(sessionId=sid, contentBlocks=[
+        dict(type='text', text=prompt)]))['messageId']
+    track(sid, message)
+    inserted, root, answer = False, None, ''
+    for packet in peer.events():
+        data = packet.get('params') or {}
+        if packet.get('method') != 'session.event' or data.get('sessionId') != sid:
+            continue
+        event = data['event']
+        kind, info = event['type'], event.get('data') or {}
+        if kind == 'sandbox/mode' and info.get('mode') != mode:
+            raise RuntimeError('DeepSeek 运行时目录权限与所选模式不符，已停止')
+        if kind == 'agent/inbox/spliced':
+            inserted |= any(m['id'] == message for m in info.get('inserted', []))
+        if kind == 'turn/start' and inserted and root is None:
+            root = info['turn']
+        if root is None or info.get('turn') != root:
+            continue
+        if kind == 'assistant/message':
+            answer = '\n'.join(b['text'] for b in info['message']['content'] if b['type'] == 'text')
+            progress(answer)
+        if kind == 'turn/end':
+            reason = info['reason']
+            if reason['kind'] != 'completed':
+                raise RuntimeError('DeepSeek · ' + str(reason)[:400] + '，请检查登录和模型配置')
+            return answer
+
+
+def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
+    is_codex = tool == 'Codex'
+    binary = config['codex' if is_codex else 'dsh']
+    if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
+        raise ValueError('未找到 ' + tool + '，请在画布的「运行设置」指定程序路径')
+    mode = 'workspace-write' if writable else 'read-only'
+    env = os.environ.copy()
+    # Keep desktop configuration out of child sessions.
+    for key in ('AGP_HOME', 'AGP_CODEX', 'AGP_DSH', 'AGP_WEBVIEW2_SDK'):
+        env.pop(key, None)
+    if is_codex:
+        args = [binary, 'app-server', '--stdio']
+        model = config.get('codexModel', '')
+    else:
+        args = [binary, '--profile', 'sdk']
+        env['DSH_PERMISSION_MODE'] = mode
+        model = config['model'] or 'deepseek-v4-flash'
+    peer = Peer(args, str(cwd), env, stop)
+    completed = False
+    try:
+        answer = (codex if is_codex else deepseek)(
+            peer, str(cwd), mode, model, session, prompt, track, progress)
+        if not answer or not answer.strip():
+            raise RuntimeError('运行时没有返回最终文本，自动协作已停止')
+        completed = True
+        return answer.strip()
+    finally:
+        peer.close(completed)

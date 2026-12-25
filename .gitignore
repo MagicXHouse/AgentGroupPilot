@@ -1,0 +1,21 @@
+# Local design notes, trials and original prototypes
+/docs/
+/开发交接.md
+/.vs/
+/.vscode/
+/.idea/
+__pycache__/
+*.py[cod]
+*.exe
+*.dll
+*.sqlite*
+*.db*
+*.log
+*.jsonl
+.env*
+settings.json
+*.user
+*.bak
+/build/
+/dist/
+/.venv/
