@@ -499,44 +499,129 @@ function readable(j) {
   }
   return j.text
 }
-function transcript({ n, t, r, f, old }) {
-  const jobs = sessionJobs(r, t.id)
+// Keep rendering local. Model output must never create active HTML or fetch images.
+const markdown = markdownit({ html: false, breaks: true })
+markdown.renderer.rules.image = (tokens, i) => esc('[图片 · ' + (tokens[i].content || '未加载') + ']')
+markdown.renderer.rules.link_open = (tokens, i) =>
+  `<button type="button" class="md-link" data-act="linkAddress" data-k="${esc(tokens[i].attrGet('href'))}" title="查看链接地址">`
+markdown.renderer.rules.link_close = () => '</button>'
+markdown.renderer.rules.table_open = () => '<div class="table-scroll"><table>'
+markdown.renderer.rules.table_close = () => '</table></div>'
+const renderedAnswers = new WeakMap()
+function formatted(text) {
+  try {
+    return markdown.render(text)
+  } catch {
+    return `<div class="plain">${esc(text)}</div>`
+  }
+}
+function answerHtml(job) {
+  if (!renderedAnswers.has(job)) renderedAnswers.set(job, formatted(job.answer))
+  return renderedAnswers.get(job)
+}
+
+function isDispatch(job) {
+  const text = job.answer.trimStart()
+  const marker = '\x60\x60\x60agp'
+  return (
+    !!job.targets ||
+    job.status === 'waiting' ||
+    text.startsWith(marker) ||
+    (job.status === 'running' && !!text && marker.startsWith(text))
+  )
+}
+
+// Jobs arrive in creation order. A chain starts with one user request, but its
+// answer can be several calls later, after one or more rounds of peer feedback.
+function conversation(r, task) {
+  const roots = new Map(),
+    direct = new Map(),
+    all = []
+  for (const job of records) {
+    if (job.task !== task) continue
+    if (!roots.has(job.chain)) roots.set(job.chain, job)
+    if (job.sid !== r.sid) continue
+    const request = roots.get(job.chain)
+    const human = request === job && job.source === '你'
+    all.push({ request: job, reply: job, human })
+    if (request.sid === r.sid && request.source === '你')
+      direct.set(job.chain, { request, reply: job, human: true })
+  }
+  const turns = [...direct.values()]
+  const hasTeam = all.length > turns.length || turns.some(({ reply }) => isDispatch(reply))
+  return { turns, all, hasTeam }
+}
+function dispatchHtml(job, f) {
+  if (job.targets) return esc(job.answer)
+  if (busy(job) && job.status !== 'waiting') return '正在派工…'
+  try {
+    const calls = JSON.parse(job.answer.trimStart().slice(6, -3).trim()).send
+    return calls
+      .map((call) => {
+        const member = person(call.to, f)
+        const link = member
+          ? btn('show', icon('pop', 13) + esc(member.name), 'circlelink', member.id)
+          : esc(call.to)
+        return `<strong>→ ${link}</strong><div class="plain">${esc(call.message)}</div>`
+      })
+      .join('')
+  } catch {
+    return '派工内容不完整，可在详情查看原文。'
+  }
+}
+function transcript({ n, t, r, f, old }, messages, expanded) {
+  const turns = expanded ? messages.all : messages.turns
   const head = `<div class="box"><strong>${esc(t.name)}</strong><div class="fine remark">${esc(t.goal)}</div>
  ${r.note ? '<div class="rule"></div><strong>交接摘要</strong><div class="fine remark">' + esc(r.note) + '</div>' : ''}
  ${n.share ? '<small>共用上下文，当前只显示本任务的消息。</small>' : ''}</div>`
-  if (!jobs.length)
+  if (!turns.length)
     return (
       head +
-      `<div class="reply">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}</div><div class="prose">${esc(n.job)}</div>
- <div class="fine">${n.lead ? '告诉我你想讨论的事，需要时可以指定同事一起参与。' : '可以直接发消息给我，或让工头安排工作。'}</div></div></div>`
+      `<div class="reply">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}</div><div class="prose plain">${esc(n.job)}</div>
+ <div class="fine">${messages.hasTeam ? '还没有直接对话。点上方「协作过程」可查看我参与的工作。' : n.lead ? '告诉我你想讨论的事，需要时可以指定同事一起参与。' : '可以直接发消息给我，或让工头安排工作。'}</div></div></div>`
     )
   return (
     head +
-    jobs
-      .map((j) => {
-        const peers = records.filter((x) => x.chain === j.chain && x.node !== n.id)
-        const refs = [...new Set(peers.map((x) => x.node))].map((k) => person(k, f)).filter(Boolean)
-        let body = esc(j.answer)
-        if (j.answer.startsWith('\x60\x60\x60agp')) {
-          try {
-            body = JSON.parse(j.answer.slice(6, -3).trim())
-              .send.map((x) => '→ ' + esc(person(x.to, f)?.name || x.to) + '\n' + esc(x.message))
-              .join('\n\n')
-          } catch {}
-        }
+    turns
+      .map(({ request, reply, human }) => {
+        const dispatch = isDispatch(reply)
+        let body = ''
+        if (!dispatch) body = answerHtml(reply)
+        else if (expanded) body = dispatchHtml(reply, f)
+        else if (busy(reply)) body = '正在协作…'
         const forward =
-          !old && j.status === 'done' && f.members.some((m) => allows(n, m))
-            ? btn('forward', '转给同事', 'textlink compact', j.id)
+          !old && !dispatch && reply.status === 'done' && f.members.some((m) => allows(n, m))
+            ? btn('forward', '转给同事', 'textlink compact', reply.id)
             : ''
-        const links = refs.length
-          ? `<div class="people">${refs.map((m) => btn('show', icon('pop', 13) + esc(m.name), 'circlelink', m.id)).join('')}</div>`
-          : ''
-        return `<div class="human"><small>${esc(j.source)} · ${stamp(j)}</small><div class="bubble">${esc(readable(j))}</div></div>
- <div class="reply">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(j)}${btn('record', '详情', 'textlink compact', j.id)}${forward}</div>
- <div class="prose">${body || (!j.error ? '等待回复…' : '')}</div>${j.error ? '<div class="err">' + esc(j.error) + '</div>' : ''}${links}</div></div>`
+        const input = human
+          ? `<div class="human"><small>你 · ${stamp(request)}</small><div class="bubble">${esc(request.text)}</div></div>`
+          : `<div class="internal" data-chain="${esc(request.chain)}"><strong>${esc(request.source)} · ${stamp(request)}</strong><div class="prose">${formatted(readable(request))}</div></div>`
+        return `${input}
+ <div class="reply${expanded && dispatch ? ' dispatch' : ''}" data-chain="${esc(reply.chain)}">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(reply)}${btn('record', '详情', 'textlink compact', reply.id)}${forward}</div>
+ <div class="prose">${body || (busy(reply) ? '等待回复…' : '')}</div>${reply.error ? '<div class="err">' + esc(reply.error) + '</div>' : ''}</div></div>`
       })
       .join('')
   )
+}
+let showTeam = false,
+  directScroll = 0
+function toggleTeam() {
+  if (showTeam) {
+    showTeam = false
+    chat()
+    $('.chatlog').scrollTop = directScroll
+    return
+  }
+  const log = $('.chatlog')
+  directScroll = log.scrollTop
+  const top = log.getBoundingClientRect().top
+  const chain = $$('.reply[data-chain]', log).find((el) => el.getBoundingClientRect().bottom > top)?.dataset
+    .chain
+  showTeam = true
+  chat()
+  const steps = $$('.reading .internal, .reading .dispatch')
+  const target = steps.find((el) => el.dataset.chain === chain) || steps.at(-1)
+  target?.scrollIntoView({ block: 'start' })
 }
 const draftKey = (c) => [id, c.t.id, c.r.sid].join('-')
 function chat() {
@@ -553,11 +638,27 @@ function chat() {
     auto = autoTalk[draftKey(c)] ?? true
   const draft = userText[draftKey(c)] || ''
   const previous = $('.chatlog'),
-    bottom = previous ? previous.scrollHeight - previous.clientHeight - previous.scrollTop : 0
+    priorTop = previous?.scrollTop || 0,
+    bottom = previous ? previous.scrollHeight - previous.clientHeight - priorTop : 0
   const focused = document.activeElement === $('#say'),
-    cursor = $('#say')?.selectionStart
+    cursor = $('#say')?.selectionStart,
+    selectionEnd = $('#say')?.selectionEnd
   const newTopic = htmlKey !== draftKey(c)
   htmlKey = draftKey(c)
+  const messages = conversation(r, t.id)
+  if (newTopic || !messages.hasTeam) showTeam = false
+  const rounds = (showTeam ? messages.all : messages.turns).filter(
+    ({ reply }) => reply.status === 'done',
+  ).length
+  const teamButton = messages.hasTeam
+    ? btn(
+        'toggleTeam',
+        showTeam ? '只看对话' : '协作过程',
+        showTeam ? 'minor compact' : 'ghost compact',
+        '',
+        showTeam ? '隐藏 AI 之间的沟通' : '显示本会话的派工和回传',
+      )
+    : ''
   post('caption', {
     caption:
       n.name +
@@ -572,10 +673,10 @@ function chat() {
  <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="optional">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(r)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
  <div class="tools">${btn('pin', icon(old ? 'lock' : w.follow ? 'follow' : 'pin', 15) + (old ? '已归档' : w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'minor', id)}
  <span class="divider"></span>${btn('move', icon('screen', 16) + '屏 ' + ((location?.screen ?? 0) + 1), 'ghost pos', id, '移至其他显示器')}${ib('back', 'graph', '定位主画布') + ib('context', 'settings', '节点资料与会话设置', n.id)}</div></header>
- <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${r.rounds} 轮</span><div class="grow"></div>
- ${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
+ <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${rounds} 轮</span><div class="grow"></div>
+ ${teamButton}${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
  ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle('本窗已固定，画布正在查看「' + taskOf().name + '」')} ${f.key === store.work ? btn('sync', '切到画布任务') : ''}</div>` : ''}
- <div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${old ? '会话存档' : '本次讨论'}</div>${transcript(c)}</div></div>
+ <div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${showTeam ? '含协作过程' : old ? '会话存档' : '本次讨论'}</div>${transcript(c, messages, showTeam)}</div></div>
  ${
    old
      ? `<div class="row archived">${icon('lock', 16)} 旧会话仅供查阅　${btn('openLatest', '另开当前会话', 'button compact')}</div>`
@@ -586,10 +687,10 @@ function chat() {
  }
  </section>`
   const log = $('.chatlog')
-  log.scrollTop = newTopic || bottom < 50 ? log.scrollHeight : previous.scrollTop
+  log.scrollTop = newTopic || bottom < 50 ? log.scrollHeight : priorTop
   if (focused && !newTopic && $('#say')) {
     $('#say').focus()
-    $('#say').setSelectionRange(cursor, cursor)
+    $('#say').setSelectionRange(cursor, selectionEnd)
   }
 }
 function render() {
@@ -915,10 +1016,11 @@ function transfer(k) {
     r = current(n, t.id),
     sid = r.sid
   if (busy(lastJob(r))) return msg('请先停止本次协作再交接')
-  const last = sessionJobs(r, t.id)
-    .filter((j) => j.status === 'done')
+  const messages = conversation(r, t.id)
+  const last = (showTeam ? messages.all : messages.turns)
+    .filter(({ reply }) => reply.status === 'done' && !isDispatch(reply))
     .at(-1)
-  const value = [t.name + ' · ' + t.goal, r.note, last?.text, last?.answer]
+  const value = [t.name + ' · ' + t.goal, r.note, last && readable(last.request), last?.reply.answer]
     .filter(Boolean)
     .join('\n')
     .slice(-12000)
@@ -1258,12 +1360,13 @@ function showRecord(k) {
   let model = j.targets ? '手动转发' : '未记录'
   if (j.requestedModel) model = '指定 ' + modelName({ model: j.requestedModel })
   if (j.model) model = modelName(j)
+  const request = !home && !showTeam ? records.find((job) => job.chain === j.chain) : j
   const f = flow(j.flow),
     n = person(j.node, f),
     t = taskOf(f, j.task)
   dialog(
     n.name + ' · ' + jobStates[j.status][0],
-    `<div class="box">${kv('任务', t.name)}${kv('消息来自', j.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(j))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
+    `<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
     (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
       btn('openRecord', '打开对应会话', 'primary', j.id),
   )
@@ -1349,6 +1452,17 @@ function action(el) {
       break
     case 'record':
       showRecord(k)
+      break
+    case 'toggleTeam':
+      toggleTeam()
+      break
+    case 'linkAddress':
+      dialog(
+        '链接地址',
+        `<div class="field"><textarea readonly rows="4" aria-label="链接地址">${esc(k)}</textarea></div><small>按 Ctrl+C 复制地址。</small>`,
+        btn('close', '关闭'),
+      )
+      $('textarea', overlay).select()
       break
     case 'forward':
       forwardToPeers(

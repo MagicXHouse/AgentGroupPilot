@@ -1,0 +1,113 @@
+// Offline UI checks. Load the same local scripts, with no desktop bridge.
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
+const { join } = require('node:path')
+const vm = require('node:vm')
+
+const read = (name) => readFileSync(join(__dirname, '..', 'web', name), 'utf8')
+const stub = { addEventListener() {} }
+const page = vm.createContext({
+  URLSearchParams,
+  location: { search: '' },
+  window: stub,
+  document: { ...stub, querySelector: () => stub },
+})
+for (const [, src] of read('desktop.html').matchAll(/<script src="([^"]+)"/g))
+  vm.runInContext(read(src), page, { filename: src })
+
+const lead = { id: 'l', name: '协调员', lead: true }
+const peer = { id: 'p', name: '老师', to: ['l'] }
+const request = {
+  id: 'q',
+  chain: 'a',
+  node: 'l',
+  sid: 's',
+  task: 'task',
+  source: '你',
+  text: '请讲课',
+  answer: '',
+  status: 'done',
+  at: 1,
+}
+const assign = { ...request, answer: '```agp\n{"send":[{"to":"p","message":"准备资料"}]}\n```' }
+const work = {
+  ...request,
+  id: 'w',
+  node: 'p',
+  sid: 'other',
+  source: lead.name,
+  text: '准备资料',
+  answer: '内部回复',
+}
+const final = {
+  ...request,
+  id: 'end',
+  source: '协作回传',
+  text: JSON.stringify([{ name: peer.name, reply: work.answer }]),
+  answer: '# 正式讲解',
+}
+
+function transcript(jobs, expanded = false, member = lead) {
+  page.jobs = jobs
+  vm.runInContext('records=jobs', page)
+  const r = { sid: member === lead ? 's' : 'other' },
+    t = { id: 'task', name: '讨论' }
+  const view = page.conversation(r, t.id)
+  return page.transcript({ n: member, t, r, f: { members: [lead, peer] } }, view, expanded)
+}
+
+test('one question and the final response survive multiple rounds of delegation', () => {
+  const jobs = [assign, work, { ...assign, id: 'middle', source: '协作回传', text: final.text }, final]
+  const html = transcript(jobs)
+  assert.equal(html.match(/请讲课/g).length, 1)
+  assert.match(html, /<h1>正式讲解<\/h1>/)
+  assert.doesNotMatch(html, /agp|内部回复|准备资料|协作回传/)
+  assert.match(html, /data-act="forward"[^>]+data-k="end"/)
+  const full = transcript(jobs, true)
+  assert.match(full, /准备资料/)
+  assert.match(full, /内部回复/)
+})
+
+test('peer sessions hide delegated work, including when the sender is named 你', () => {
+  const jobs = [
+    assign,
+    { ...work, source: '你' },
+    final,
+    { ...work, id: 'question', chain: 'b', source: '你', text: '问老师', answer: '老师直接回答' },
+    { ...work, chain: 'c', source: '你', task: 'other', answer: '其他任务' },
+  ]
+  const html = transcript(jobs, false, peer)
+  assert.match(html, /老师直接回答/)
+  assert.doesNotMatch(html, /准备资料|内部回复|其他任务|正式讲解/)
+  assert.match(transcript(jobs, true, peer), /内部回复/)
+})
+
+test('dispatch stays hidden from streaming through failure and manual forwarding', () => {
+  for (const status of ['running', 'waiting', 'stopped', 'failed', 'unknown']) {
+    const job = {
+      ...assign,
+      status,
+      error: status === 'failed' ? '本轮失败' : '',
+      answer: assign.answer.slice(0, -6),
+    }
+    const html = transcript([job])
+    assert.doesNotMatch(html, /agp|准备资料|"send"/)
+    if (status === 'failed') assert.match(html, /本轮失败/)
+  }
+  const manual = { ...request, targets: ['p'], answer: '指定转发' }
+  assert.doesNotMatch(transcript([manual, work, final]), /内部回复|指定转发/)
+  assert.match(transcript([manual, work, final]), /正式讲解/)
+})
+
+test('Markdown is local, multiline and safe to render as a reply', () => {
+  const answer =
+    '## 标题\n\n- **重点**\n- `代码`\n\n---\n\n> 引用\n\n|列|\n|---|\n|值|\n\n```cpp\nif (a < b) {}\n```\n\n[文档](https://example.org/)\n\n![图片](https://example.org/p.png)\n\n<button data-act="send">按钮</button>'
+  const html = transcript([{ ...request, answer }])
+  for (const tag of ['h2', 'ul', 'strong', 'code', 'hr', 'blockquote', 'table', 'pre'])
+    assert.ok(html.includes('<' + tag + '>'), tag)
+  assert.match(html, /a &lt; b/)
+  assert.match(html, /&lt;button/)
+  assert.match(html, /data-act="linkAddress"/)
+  assert.doesNotMatch(html, /<img|<a |<button data-act="send"/)
+})

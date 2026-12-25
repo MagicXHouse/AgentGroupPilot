@@ -19,6 +19,8 @@
 
 ## 按自己的习惯组织协作
 
+- **只看对话。** AI 窗口默认显示你对这位成员的提问和它的最终答复。点顶部「协作过程」可查看派工和同事回传，点「只看对话」返回原来的阅读位置。切换任务或会话后自动收起。这个开关只影响显示，是否允许成员派工仍由输入框下方的「允许协作」决定。
+- **阅读 Markdown。** AI 的新旧回复都支持标题、列表、表格、引用和代码块。点击链接可查看并复制地址。应用不会自动加载回复中的图片或执行 HTML，原文保留在「详情」里。
 - **查看模型。** 成员详情和独立窗口顶部显示会话模型，工具返回推理强度时也会显示。开聊前的「默认」「预设」和工具尚未确认的「指定」仅代表配置。点回复旁的「详情」可查看本轮实际记录。旧版 Codex 会话会尝试补读会话信息，无法追溯每一轮的模型。
 - **查看额度。** 画布左下角显示本机 Codex 登录账号各周期的剩余比例和本地重置时间。打开应用时读取，此后每 5 分钟刷新一次，也可点刷新按钮。查询不发送聊天消息。额度由账号共享，暂不显示 DeepSeek 余额。
 - **工作流和任务分开。** 工作流保留团队、目标和通信关系。换任务时，工头默认沿用会话，其他成员默认新开会话。两种策略都能在节点配置里改。共用会话的模型能看到之前任务的上下文。
@@ -44,8 +46,11 @@
 
 `desktop/` 是 C# WinForms 和 WebView2 宿主，`web/` 是本地页面，`pilot/` 通过标准输入输出与宿主通信。用 `AGP_HOME` 可指定独立数据目录，`AGP_CODEX` 和 `AGP_DSH` 可在首次启动时指定工具路径，`AGP_WEBVIEW2_SDK` 可指向解压后的 SDK 包根目录。
 
+`web/vendor/` 包含 [markdown-it](https://github.com/markdown-it/markdown-it) 15.2.1 的浏览器发行文件和 [MIT 许可证](web/vendor/markdown-it.LICENSE)。运行应用无需 Node.js。可选的聊天窗口测试使用 Node.js 18 或更高版本。
+
 ```powershell
 python -B -m unittest discover -s tests -v
+node --test tests/transcript.test.js
 powershell.exe -NoProfile -File .\desktop\start.ps1 -BuildOnly
 ```
 
