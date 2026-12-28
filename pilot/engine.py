@@ -12,7 +12,7 @@ from . import account, runtimes
 from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
 
 ACTIVE = ('running', 'waiting', 'stopping')
-BUDGET = 12
+BUDGET = 100
 
 
 def uid():
@@ -39,6 +39,8 @@ class Engine:
         self.account_stop = threading.Event()
         self.account_reader = None
         self.account_binary = None
+        self.check_stop = threading.Event()
+        self.check_thread = None
         self.db = sqlite3.connect(self.directory / 'pilot.sqlite3', check_same_thread=False)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS board(rev INTEGER, value TEXT);
@@ -82,9 +84,11 @@ class Engine:
             return
         with self.lock:
             if cmd == 'hello':
-                self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev,
+                self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev, turnBudget=BUDGET,
                                jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
-                               bookmarks=True))
+                               bookmarks=True, runtimeCheck=True))
+            elif cmd == 'checkRuntime' and source == 'main' and self.board:
+                self._check_runtime()
             elif cmd == 'handled':
                 job = self.jobs.get(request['jobId'])
                 if job and job.get('needsReply'):
@@ -123,6 +127,39 @@ class Engine:
                 if cmd == 'retry':
                     request = self._retry_request(request)
                 self.start(request, source)
+
+    def _check_runtime(self):
+        # Probe the selected Codex session (or another Codex member of this team).
+        # Ignore any executable or folder supplied by the caller.
+        board = self.board
+        flow = next((f for f in board['flows'] if f['key'] == board['work']), None)
+        member = None
+        task = flow and next((t for t in flow['tasks'] if t['id'] == flow.get('task')), None)
+        if task:
+            members = [n for n in flow['members'] if n.get('teamId') == task.get('teamId')]
+            for node in sorted(members, key=lambda n: n['id'] != flow.get('selected')):
+                run = node['runs']['*' if node['share'] else task['id']][-1]
+                if run['tool'] == 'Codex':
+                    member = node
+                    break
+        writable = bool(member and member['perm'] == '允许写入')
+        label = member['name'] + ' · ' + member['perm'] if member else '本机目录 · 只读'
+        self.check_stop.set()
+        stop = self.check_stop = threading.Event()
+        self.emit(dict(kind='runtimeCheck', target='main', pending=True, label=label))
+
+        def check():
+            try:
+                cwd = workspace(self.directory, member) if member else self.directory
+                result = runtimes.check_environment(board['settings'], cwd, writable, stop)
+            except Exception as exc:
+                result = dict(ok=False, message=str(exc)[:420] or '检查失败，请重试。')
+            with self.lock:
+                if not stop.is_set():
+                    self.emit(dict(kind='runtimeCheck', target='main', label=label, checkedAt=time.time(), **result))
+
+        self.check_thread = threading.Thread(target=check, daemon=True)
+        self.check_thread.start()
 
     def _publish_account(self, **changes):
         self.account_info = {**self.account_info, **changes}
@@ -441,6 +478,7 @@ class Engine:
 
     def close(self):
         with self.lock:
+            self.check_stop.set()
             self.account_stop.set()
             for chain in self.active.values():
                 chain.stop.set()
@@ -449,5 +487,7 @@ class Engine:
             worker.join(timeout=8)
         if self.account_reader:
             self.account_reader.join(timeout=2)
+        if self.check_thread:
+            self.check_thread.join(timeout=2)
         if not self.threads:
             self.db.close()

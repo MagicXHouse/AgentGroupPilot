@@ -65,6 +65,8 @@ let store = null,
   records = [],
   defaults = {},
   account = {},
+  turnBudget,
+  runtimeHealth = null,
   canBookmark = false,
   refreshTimer
 const jobStates = {
@@ -130,22 +132,47 @@ function starter() {
   f.selected = ids[0]
   save()
 }
+function runtimePanel(report) {
+  if (!report) return ''
+  const { pending, ok, mxc, label, message, checkedAt, deepseek } = report
+  const dsh = deepseek === undefined ? '' : 'DeepSeek · ' + (deepseek ? '程序路径有效' : '未找到程序，可选') + '。'
+  const state = pending ? '检查中' : !ok ? '检查失败' : mxc ? 'MXC 可用' : '正常'
+  const time = checkedAt ? new Date(checkedAt * 1000).toTimeString().slice(0, 8) : ''
+  return `<div class="spread"><strong>运行环境自检</strong>
+    <span class="status ${pending ? 'run' : ok ? 'ok' : 'warn'}">${state}</span>
+    <div class="grow"></div>${pending ? '' : btn('checkRuntime', icon('follow', 14) + '重新检查', 'button compact')}</div>
+    <div class="fine">Codex · ${esc(label)} ${time}</div>
+    <div class="fine ${!pending && !ok ? 'err' : ''}">${esc(pending ? '正在验证沙箱能否运行本地命令…' : message)}</div>
+    <small>${dsh}自检使用已保存的设置，不发送消息或调用模型。</small>`
+}
+function showRuntimeHealth() {
+  const panel = $('#runtime-health')
+  if (panel) panel.innerHTML = runtimePanel(runtimeHealth)
+  const button = $('[data-act=runtime]', root)
+  if (!button || !runtimeHealth) return
+  const { pending, ok, mxc } = runtimeHealth
+  button.dataset.health = pending ? 'checking' : ok ? 'ready' : 'failed'
+  button.title = '运行设置 · ' + (pending ? '正在自检' : !ok ? '环境自检失败' : mxc ? 'MXC 沙箱可用' : '环境自检通过')
+  button.setAttribute('aria-label', button.title)
+}
 function runtimes() {
   const s = store.settings
   form(
     '运行设置',
     `<div class="fine">使用本机 CLI 的登录状态。程序路径只保存在本机，请仅选择你信任的官方工具。</div>
+ ${runtimeHealth ? `<div class="box" id="runtime-health" role="status">${runtimePanel(runtimeHealth)}</div>` : ''}
  ${field('Codex 程序', 'codex', s.codex, 0, 'codex.exe 的完整路径')}
  ${field('Codex 模型（留空沿用本机设置）', 'codexModel', s.codexModel)}
  ${field('DeepSeek Harness 程序', 'dsh', s.dsh, 0, 'dsh.cmd 或 dsh.exe 的完整路径')}
  ${field('DeepSeek 模型', 'model', s.model)}
- <small>发送消息会使用对应账号的额度。允许协作时，同事会收到派工内容，回复会回到发起方。每次最多 12 轮，单批最多 6 位成员。</small>`,
+ <small>发送消息会使用对应账号的额度。允许协作时，同事会收到派工内容，回复会回到发起方。每次协作全队共享 ${turnBudget} 轮，包含派工、回复和汇总，单批最多 6 位成员。</small>`,
     '保存',
     (v) => {
       store.settings = v
       dismissModal()
       save()
       command('refreshAccount')
+      if (runtimeHealth) command('checkRuntime')
     },
   )
 }
@@ -744,7 +771,7 @@ function chat() {
      : `<div class="compose"><div class="write"><textarea id="say" maxlength="24000" placeholder="给${esc(n.name)}发消息…" aria-label="输入消息">${esc(draft)}</textarea>
  <div class="row">${btn('context', icon('folder', 15) + '工作资料', 'ghost', n.id)}<span class="grow"></span><label class="chk"><input type="checkbox" id="auto" ${auto ? 'checked' : ''}>允许协作</label>
  ${working ? btn('stop', '停止协作', 'stop button', activeJob.chain) : btn('send', icon('send', 18), 'primary send', '', '发送消息')}</div></div>
- <div class="dockhint">${working ? '此会话正在运行 · 停止会中断本次关联的所有成员' : auto ? '可联系授权成员 · 最多 12 轮 · Enter 发送' : '仅此 AI 回复 · Enter 发送 · Shift + Enter 换行'}</div></div>`
+ <div class="dockhint">${working ? '此会话正在运行 · 停止会中断本次关联的所有成员' : auto ? `可联系授权成员 · 全队最多 ${turnBudget} 轮 · Enter 发送` : '仅此 AI 回复 · Enter 发送 · Shift + Enter 换行'}</div></div>`
  }
  </section>`
   const log = $('.chatlog')
@@ -767,6 +794,7 @@ function render() {
     const y = $('.rail')?.scrollTop || 0,
       top = $('.info')?.scrollTop || 0
     canvas()
+    showRuntimeHealth()
     $('.rail').scrollTop = y
     if ($('.info')) $('.info').scrollTop = top
   } else chat()
@@ -1597,6 +1625,12 @@ function action(el) {
     case 'runtime':
       runtimes()
       break
+    case 'checkRuntime':
+      if (runtimeHealth?.pending) return
+      if (['codex', 'dsh'].some((name) => $(`[name=${name}]`, overlay).value.trim() !== (store.settings[name] || '')))
+        return msg('程序路径有改动，请先保存，保存后会自动检查')
+      command('checkRuntime')
+      break
     case 'refreshAccount':
       command('refreshAccount')
       break
@@ -2084,12 +2118,18 @@ function sync(event) {
       if (!home) turnNav.refreshBookmarks(packet.jobId)
       return
     }
+    case 'runtimeCheck':
+      runtimeHealth = packet
+      showRuntimeHealth()
+      return
     case 'account':
       account = packet.account
       showAccount()
       return
     case 'hello':
       canBookmark = !!packet.bookmarks
+      // A window opened before the desktop service restarts still uses the old limit.
+      turnBudget = packet.turnBudget ?? 12
       account = packet.account || { error: '重启应用后可查看额度' }
       defaults = packet.defaults
       records = packet.jobs
@@ -2098,6 +2138,10 @@ function sync(event) {
       if (!store && home) {
         store = newBoard()
         persist()
+      }
+      if (home && packet.runtimeCheck) {
+        runtimeHealth = { pending: true, label: '当前环境' }
+        command('checkRuntime')
       }
       if (home && packet.account) {
         clearInterval(refreshTimer)

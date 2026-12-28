@@ -12,6 +12,7 @@ import uuid
 from . import references
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+WINDOWS = os.name == 'nt'
 
 
 def detect():
@@ -119,6 +120,76 @@ def initialize_codex(peer, experimental=False):
     peer.call('initialized', {}, notify=True)
 
 
+def probe_sandbox(peer, cwd, writable):
+    """Exercise process creation and directory access, without creating a turn or writing files."""
+    shell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    script = ("$ErrorActionPreference = 'Stop'; "
+              "[void][IO.Directory]::EnumerateFileSystemEntries((Get-Location).ProviderPath)"
+              ".GetEnumerator().MoveNext(); [Console]::Write('AGP_PROBE_OK')")
+    policy = dict(type='workspaceWrite' if writable else 'readOnly', networkAccess=False)
+    result = peer.call('command/exec', dict(
+        command=[str(shell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+        cwd=str(cwd), timeoutMs=8000, sandboxPolicy=policy))
+    if (not isinstance(result, dict) or result.get('exitCode') != 0
+            or str(result.get('stdout', '')).strip() != 'AGP_PROBE_OK'):
+        raise RuntimeError('沙箱未能读取工作目录，请检查目录权限和 PowerShell')
+
+
+def open_codex(binary, cwd, writable, stop, experimental=False):
+    """Only retry provisioning, never a thread, a prompt or an access denial."""
+    args = [binary, 'app-server', '--stdio']
+    for mxc in ((False, True) if WINDOWS else (False,)):
+        if stop.is_set():
+            raise InterruptedError('已停止')
+        options = ['-c', 'windows.sandbox="mxc"'] if mxc else []
+        peer = Peer(args + options, str(cwd), cli_environment(), stop)
+        ready = False
+        try:
+            peer.timeout = 15
+            initialize_codex(peer, experimental)
+            if WINDOWS:
+                try:
+                    probe_sandbox(peer, cwd, writable)
+                except RuntimeError as exc:
+                    if not mxc and any(reason in str(exc).lower() for reason in (
+                            'app runtime provisioning service is unavailable',
+                            'orchestrator_helper_exit_nonzero')):
+                        continue
+                    raise
+            if stop.is_set():
+                raise InterruptedError('已停止')
+            peer.timeout = 90
+            ready = True
+            return peer, mxc
+        except InterruptedError:
+            raise
+        except (OSError, RuntimeError) as exc:
+            scope = '默认沙箱和 MXC' if mxc else '默认环境'
+            raise RuntimeError(f'Codex {scope}自检失败，未发送给模型。请检查运行设置。{exc}') from exc
+        finally:
+            if not ready:
+                peer.close(False)
+
+
+def check_environment(settings, cwd, writable, stop):
+    """Diagnostics use saved executables only and never open a model session."""
+    binary = Path(settings.get('codex') or '')
+    dsh = Path(settings.get('dsh') or '')
+    report = dict(ok=False, deepseek=bool(dsh.is_absolute() and dsh.is_file()))
+    if not binary.is_absolute() or not binary.is_file():
+        report['message'] = '请先设置有效的 Codex 程序路径。'
+    else:
+        try:
+            peer, mxc = open_codex(str(binary), cwd, writable, stop)
+            peer.close(True)
+            report.update(ok=True, mxc=mxc, message=(
+                '默认沙箱初始化失败，已通过 MXC 验证命令执行和目录读取。' if mxc else
+                '已通过命令执行和目录读取检查。' if WINDOWS else '已连接 Codex 服务。'))
+        except (OSError, RuntimeError) as exc:
+            report['message'] = str(exc)[:420]
+    return report
+
+
 class WriterBusy(RuntimeError):
     """The original thread belongs to another client. No prompt was sent."""
 
@@ -147,7 +218,6 @@ def fork_idle_thread(peer, options, previous_turn):
 
 def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on_limits=None,
           previous_turn=None):
-    initialize_codex(peer, bool(roots))
     options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
     if model:
         options['model'] = model
@@ -263,15 +333,15 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
         raise ValueError('未找到 ' + tool + '，请在画布的「运行设置」指定程序路径')
     mode = 'workspace-write' if writable else 'read-only'
-    env = cli_environment()
     if is_codex:
-        args = [binary, 'app-server', '--stdio']
+        peer, _ = open_codex(binary, cwd, writable, stop, bool(config.get('references')))
         model = config.get('codexModel', '')
     else:
         args = [binary, '--profile', 'sdk']
+        env = cli_environment()
         env['DSH_PERMISSION_MODE'] = mode
         model = config['model'] or 'deepseek-v4-flash'
-    peer = Peer(args, str(cwd), env, stop)
+        peer = Peer(args, str(cwd), env, stop)
     completed = False
     try:
         params = (peer, str(cwd), mode, model, session, prompt, track, progress)

@@ -59,6 +59,18 @@ class PilotTests(unittest.TestCase):
         self.assertFalse(self.engine.busy)
         return list(self.engine.jobs.values())
 
+    def test_shared_turn_budget_allows_summary_after_twelve_turns(self):
+        self.engine.handle(dict(cmd='hello', window='chat'))
+        self.assertEqual(self.events[-1]['turnBudget'], 100)
+        self.engine.board['flows'][0]['members'][1]['to'] = ['two']
+        answers = iter([send('one'), send('two'), 'review', 'feedback'] * 3 + ['summary'])
+        self.reply = lambda text: next(answers)
+        self.ask()
+        jobs = self.finish()
+        self.assertEqual(len(jobs), 13)
+        self.assertTrue(all(j['status'] == 'done' for j in jobs))
+        self.assertEqual(jobs[-1]['answer'], 'summary')
+
     def test_template_team_isolated_while_original_is_working(self):
         started, release = threading.Event(), threading.Event()
 

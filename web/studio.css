@@ -1631,6 +1631,34 @@ small,
 .modal.wlayout {
   width: 940px;
 }
+[data-health] {
+  position: relative;
+}
+[data-health]::after {
+  content: '';
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  border-radius: 50%;
+  width: 8px;
+  height: 8px;
+  background: #428bf5;
+  box-shadow: 0 0 0 2px white;
+}
+[data-health='ready']::after {
+  background: #1fa982;
+}
+[data-health='failed']::after {
+  background: #dc6316;
+}
+#runtime-health {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+#runtime-health .spread {
+  min-height: 30px;
+}
 .modal.node-config {
   width: 800px;
 }
