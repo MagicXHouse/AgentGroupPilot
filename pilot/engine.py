@@ -83,7 +83,16 @@ class Engine:
         with self.lock:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev,
-                               jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info))
+                               jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
+                               bookmarks=True))
+            elif cmd == 'bookmark':
+                job = self.jobs.get(request['jobId'])
+                if not job or type(request.get('value')) is not bool:
+                    raise ValueError('这条对话已不可用')
+                updated = dict(job, bookmarked=request['value'])
+                self._save(updated)
+                job.update(updated)
+                self.emit(dict(kind='bookmark', jobId=job['id'], value=job['bookmarked']))
             elif cmd == 'refreshAccount' and source == 'main' and self.board:
                 self._refresh_account()
             elif cmd in ('save', 'deleteFlow'):

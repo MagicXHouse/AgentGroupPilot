@@ -197,6 +197,24 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ask(cmd='retry', retryOf=retried['id'])
 
+    def test_bookmark_survives_restart_without_replaying_the_message(self):
+        self.ask()
+        job = self.finish()[0]
+        request = dict(cmd='bookmark', window='w', jobId=job['id'], value=True)
+        self.engine.handle(request)
+        self.assertEqual(self.events[-1], dict(kind='bookmark', jobId=job['id'], value=True))
+        reopened = Engine(self.path, self.events.append, self.run_cli)
+        try:
+            self.assertTrue(reopened.jobs[job['id']]['bookmarked'])
+            reopened.handle(dict(request, value=False))
+            self.assertFalse(reopened.jobs[job['id']]['bookmarked'])
+            self.assertEqual(reopened.rev, self.engine.rev)
+            self.assertEqual(len(self.calls), 1)
+            with self.assertRaises(ValueError):
+                reopened.handle(dict(request, jobId='removed'))
+        finally:
+            reopened.close()
+
     def test_persistence_and_no_automatic_replay(self):
         self.ask()
         job = self.finish()[0]

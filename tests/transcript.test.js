@@ -48,6 +48,15 @@ const final = {
   answer: '# 正式讲解',
 }
 
+test('turn preview locates and highlights a literal match inside a long reply', () => {
+  const text = '长段落'.repeat(80) + 'Frame[i] <b>说明</b>' + '后续'.repeat(80)
+  const snippet = page.turnSnippet(text, 'frame[i]', 85)
+  assert.ok(snippet.startsWith('…') && snippet.endsWith('…'))
+  assert.match(snippet, /<mark>Frame\[i\]<\/mark> &lt;b&gt;说明&lt;\/b&gt;/)
+  assert.equal(page.turnSnippet('提问 <script>', '', 20), '提问 &lt;script&gt;')
+  assert.equal(page.turnSnippet('1 < 2', '<', 20), '1 <mark>&lt;</mark> 2')
+})
+
 function transcript(jobs, expanded = false, member = lead) {
   page.jobs = jobs
   vm.runInContext('records=jobs', page)

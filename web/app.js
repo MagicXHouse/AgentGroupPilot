@@ -1,5 +1,8 @@
 'use strict'
 Object.assign(paths, {
+  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
+  bookmark: 'M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z',
+  bottom: 'M12 3v13m-6-6 6 6 6-6M5 21h14',
   pin: 'M15 3l6 6-2 2-1-1-5 6 1 3-1 1-9-9 1-1 3 1 6-5-1-1 2-2Zm-6 12-6 6',
   screen: 'M3 4h18v13H3zM8 21h8m-4 0v-4',
   screen2: 'M3 4h13v11H3zM8 19h5m-3 0v-4m9-7h3v11h-6',
@@ -62,6 +65,7 @@ let store = null,
   records = [],
   defaults = {},
   account = {},
+  canBookmark = false,
   refreshTimer
 const jobStates = {
   running: ['工作中', 'run'],
@@ -711,7 +715,7 @@ function chat() {
  <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${rounds} 轮</span><div class="grow"></div>
  ${teamButton}${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
  ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle('本窗已固定，画布正在查看「' + taskOf().name + '」')} ${f.key === store.work ? btn('sync', '切到画布任务') : ''}</div>` : ''}
- <div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${showTeam ? '含协作过程' : old ? '会话存档' : '本次讨论'}</div>${transcript(c, messages, showTeam)}</div></div>
+ <div class="chat-scroll"><div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${showTeam ? '含协作过程' : old ? '会话存档' : '本次讨论'}</div>${transcript(c, messages, showTeam)}</div></div></div>
  ${
    old
      ? `<div class="row archived">${icon('lock', 16)} 旧会话仅供查阅　${btn('openLatest', '另开当前会话', 'button compact')}</div>`
@@ -722,6 +726,7 @@ function chat() {
  }
  </section>`
   const log = $('.chatlog')
+  turnNav.mount(log, showTeam ? messages.all : messages.turns)
   log.scrollTop = newTopic || bottom < 50 ? log.scrollHeight : priorTop
   if (focused && !newTopic && $('#say')) {
     $('#say').focus()
@@ -1875,6 +1880,18 @@ document.addEventListener('input', (e) => {
   if (e.target.id === 'say') userText[draftKey(resolve(id))] = e.target.value
 })
 document.addEventListener('keydown', (e) => {
+  if (
+    !home &&
+    e.ctrlKey &&
+    e.key.toLowerCase() === 'f' &&
+    !e.isComposing &&
+    (view === 'none' || $('#turn-query'))
+  ) {
+    e.preventDefault()
+    turnNav.search()
+    return
+  }
+  if (e.isComposing) return
   if (e.key === 'Escape') {
     dismissModal()
     editing = false
@@ -1983,11 +2000,18 @@ function sync(event) {
     return
   }
   switch (packet.kind) {
+    case 'bookmark': {
+      const job = records.find((j) => j.id === packet.jobId)
+      if (job) job.bookmarked = packet.value
+      if (!home) turnNav.refreshBookmarks(packet.jobId)
+      return
+    }
     case 'account':
       account = packet.account
       showAccount()
       return
     case 'hello':
+      canBookmark = !!packet.bookmarks
       account = packet.account || { error: '重启应用后可查看额度' }
       defaults = packet.defaults
       records = packet.jobs
