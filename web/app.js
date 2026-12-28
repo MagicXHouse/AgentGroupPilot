@@ -77,6 +77,8 @@ const jobStates = {
   unknown: ['待核对', 'warn'],
 }
 const busy = (j) => j && ['running', 'waiting', 'stopping'].includes(j.status)
+const jobState = (j) =>
+  j.needsReply && j.status === 'done' ? ['待你回复', 'attention'] : jobStates[j.status]
 const sessionJobs = (r, t) => records.filter((j) => j.sid === r.sid && (!t || j.task === t))
 const lastJob = (r, t) => sessionJobs(r, t).at(-1)
 const stamp = (j) => new Date(j.at * 1000).toTimeString().slice(0, 5)
@@ -101,27 +103,30 @@ function newBoard() {
 }
 function starter() {
   const f = flow()
-  if (f.members.length) return
+  if (membersOf(f).length) return
   const roles = [
     ['工头', 'Codex', '协调成员，收集独立意见，汇总分歧和建议，交给我决定。'],
     ['正确性评委', 'Codex', '找出最小反例，说明失败条件和验证方法。'],
     ['简化评委', 'DeepSeek', '提出更简单的做法，说明会失去什么。'],
   ]
   const ids = roles.map(() => uid())
-  f.members = roles.map(([name, tool, job], i) => ({
-    name,
-    tool,
-    job,
-    id: ids[i],
-    lead: i === 0,
-    share: i === 0,
-    to: i ? [ids[0]] : [],
-    folder: '',
-    perm: '只读',
-    docs: '',
-    runs: {},
-    color: ['lead', 'qa', 'lean'][i],
-  }))
+  f.members.push(
+    ...roles.map(([name, tool, job], i) => ({
+      teamId: taskOf(f).teamId,
+      name,
+      tool,
+      job,
+      id: ids[i],
+      lead: i === 0,
+      share: i === 0,
+      to: i ? [ids[0]] : [],
+      folder: '',
+      perm: '只读',
+      docs: '',
+      runs: {},
+      color: ['lead', 'qa', 'lean'][i],
+    })),
+  )
   f.selected = ids[0]
   save()
 }
@@ -158,26 +163,33 @@ let editing = false,
   htmlKey = ''
 const flow = (key = store.work) => store.flows.find((f) => f.key === key)
 const person = (k, f = flow()) => f.members.find((n) => n.id === k)
-const selected = () => person(flow().selected) || flow().members[0]
 const taskOf = (f = flow(), tid = f.task) => f.tasks.find((t) => t.id === tid)
+const membersOf = (f = flow(), t = taskOf(f)) => f.members.filter((n) => n.teamId === t.teamId)
+const selected = () => {
+  const members = membersOf()
+  return members.find((n) => n.id === flow().selected) || members[0]
+}
 const pages = (n, t = flow().task) => n.runs[n.share ? '*' : t]
 const current = (n, t) => pages(n, t).at(-1)
 
-const allows = (n, o) => n.id !== o.id && (n.lead || n.to.includes(o.id))
+const allows = (n, o) => n.teamId === o.teamId && n.id !== o.id && (n.lead || n.to.includes(o.id))
 function seed() {
   for (const f of store.flows)
-    for (const n of f.members)
-      for (const t of f.tasks) {
+    for (const t of f.tasks)
+      for (const n of membersOf(f, t)) {
         const k = n.share ? '*' : t.id
         if (n.runs[k]) continue
         n.runs[k] = [{ sid: uid(), num: 1, tool: n.tool, note: '', origin: t.id }]
       }
 }
 function countRounds() {
+  const completed = new Map()
+  for (const j of records) {
+    if (j.status === 'done') completed.set(j.sid, (completed.get(j.sid) || 0) + 1)
+  }
   for (const f of store.flows)
     for (const n of f.members)
-      for (const r of Object.values(n.runs).flat())
-        r.rounds = sessionJobs(r).filter((j) => j.status === 'done').length
+      for (const r of Object.values(n.runs).flat()) r.rounds = completed.get(r.sid) || 0
 }
 const slot = (k) => hw.slots.find((x) => x.id === k)
 const binding = (n, f = flow(), t = f.task) => ({
@@ -193,8 +205,8 @@ function resolve(wid) {
   let f = flow(w.flow)
   if (!f) return
   const n = person(w.node, f),
-    t = taskOf(f, w.follow ? f.task : w.task)
-  if (!t || !n) return
+    t = taskOf(f, w.follow && n?.teamId === taskOf(f)?.teamId ? f.task : w.task)
+  if (!t || !n || t.teamId !== n.teamId) return
   const list = pages(n, t.id),
     r = w.follow
       ? list.at(-1)
@@ -229,10 +241,12 @@ function save() {
 const screenName = (i) => (i === 0 ? '主屏' : '显示器 ' + (i + 1))
 function status(n, f = flow(), t = f.task) {
   const r = current(n, t)
-  const j = lastJob(r, t),
-    active = lastJob(r)
+  const active = lastJob(r)
   if (busy(active)) return active.task === t ? jobStates[active.status] : ['其他任务', 'run']
-  if (j) return jobStates[j.status]
+  const jobs = sessionJobs(r, t)
+  // A later request from a peer must not hide a pending question for the user.
+  const j = jobs.findLast((job) => job.needsReply) || jobs.at(-1)
+  if (j) return jobState(j)
   return r.note ? ['已接手', 'ok'] : ['待命', 'dim']
 }
 const statusTag = (...a) => {
@@ -304,13 +318,14 @@ function showAccount() {
 }
 function rail() {
   const f = flow()
+  const members = membersOf(f)
   return `<aside class="rail">
  <div class="brand">${mark}AgentGroupPilot</div>
  ${btn('flows', icon('layers', 18) + `<span class="grow"><small>工作流</small>${narrowTitle(f.name)}</span>` + icon('down', 15), 'workflow wide')}
  <div class="railgroup"><div class="sectiontitle"><span>任务　${f.tasks.length}</span>${ib('newtask', 'plus', '新建任务')}</div>
  ${f.tasks.map((t) => btn('task', `<span class="dot ${records.some((j) => j.task === t.id && j.flow === f.key && busy(j)) ? 'run' : 'dim'}"></span>${narrowTitle(t.name, 'grow')}`, 'cardrow ' + (f.task === t.id ? 'current' : ''), t.id, t.goal)).join('')}</div>
- <div class="railgroup"><div class="sectiontitle"><span>独立窗口　${f.members.reduce((a, n) => a + matching(n).length, 0)} 个</span>${ib('layout', 'windows', '管理独立窗口')}</div>
- ${f.members
+ <div class="railgroup"><div class="sectiontitle"><span>独立窗口　${members.reduce((a, n) => a + matching(n).length, 0)} 个</span>${ib('layout', 'windows', '管理独立窗口')}</div>
+ ${members
    .map((n) => {
      const a = matching(n, f),
        z = openFor(n) || a[0],
@@ -387,11 +402,11 @@ function logs() {
     )
 }
 function statusTagFor(j) {
-  const [s, cls] = jobStates[j.status]
+  const [s, cls] = jobState(j)
   return `<span class="status ${cls}">${s}</span>`
 }
 function canvas() {
-  const f = flow(),
+  const members = membersOf(),
     n = selected(),
     t = taskOf(),
     history = logs()
@@ -399,21 +414,22 @@ function canvas() {
  <header class="bar"><div class="grow"><div class="row"><h1 class="ellipsis">${esc(t.name)}</h1><span class="code">${t.no}</span>${ib('edittask', 'pen', '查看或编辑任务目标')}</div><div class="intro">${narrowTitle(t.goal)}</div></div>
  <div class="tools">${btn('runtime', icon('settings', 16) + '<span class="optxt">运行设置</span>', 'button', '', '运行设置')}<div class="divider widebar"></div>${btn('layout', icon('screen2', 17) + '<span>布局管理</span>', 'button')}${btn('tile', icon('tiles', 16) + (hw.screens.length > 1 ? '双屏平铺' : '一键平铺'), 'primary')}</div></header>
  <div class="body"><div class="middle"><section class="area">
- <div class="toolrow"><div class="row"><h3>协作画布</h3><span class="mut">${f.members.length} 名成员</span></div><div class="row gap6">
- ${btn('wire', icon('link', 15) + (editing ? '完成连线' : '编辑连线'), editing ? 'minor' : 'button')}${btn('newmember', icon('plus', 15) + '新建 AI', 'button')}</div></div>
- <div class="board"><svg class="wires"></svg>${f.members.map(card).join('')}${n ? '' : `<div class="welcome">${mark}<h2>先给工作流组个队</h2><p class="fine">工头负责协调，你可以随时和任意成员对话。</p><div class="row">${btn('starter', icon('people', 16) + '创建三人评审组', 'primary')}${btn('newmember', '自己添加', 'button')}</div><small>工头和正确性评委用 Codex，简化评委用 DeepSeek<br>默认只读，发送消息后才会调用模型。</small></div>`}</div>
+ <div class="toolrow"><div class="row"><h3>协作画布</h3><span class="mut">${members.length} 名成员</span></div><div class="row gap6">
+ ${btn('templates', icon('layers', 15) + '团队模板', 'button')}${btn('wire', icon('link', 15) + (editing ? '完成连线' : '编辑连线'), editing ? 'minor' : 'button')}${btn('newmember', icon('plus', 15) + '新建 AI', 'button')}</div></div>
+ <div class="board"><svg class="wires"></svg>${members.map(card).join('')}${n ? '' : `<div class="welcome">${mark}<h2>先给工作流组个队</h2><p class="fine">工头负责协调，你可以随时和任意成员对话。</p><div class="row">${btn('starter', icon('people', 16) + '创建三人评审组', 'primary')}${btn('newmember', '自己添加', 'button')}</div><small>工头和正确性评委用 Codex，简化评委用 DeepSeek<br>默认只读，发送消息后才会调用模型。</small></div>`}</div>
  <div class="bottomtools"><div class="zoom">${ib('out', 'minus', '缩小')}${Math.round(zoom * 100)}%${ib('in', 'plus', '放大')}<span class="divider"></span>${ib('fit', 'fit', '整理布局')}</div>
  <div class="grow"></div>${editing ? `<span class="pill">${connect ? '点选可联系的成员' : '从 + 拖出连线，或依次点击两名成员'}</span>` : `<div class="legend">${icon('two', 17)}双向联系　${icon('arrow', 17)}单向联系 <span class="divider"></span>连线仅表示通信权限</div>`}</div>
  </section>
  <section class="activity"><div class="sectiontitle"><div class="row">${icon('time', 16)}<h3>协作动态</h3></div>${btn('logs', '查看记录' + icon('right', 13), 'ghost compact')}</div>${history.slice(0, 3).join('') || '<span class="mut">暂无协作记录</span>'}</section>
  </div>${inspector(n)}</div></section></div>`
-  $('.board').style.minHeight = f.members.length > 5 ? Math.ceil(f.members.length / 2) * 165 + 'px' : ''
+  $('.board').style.minHeight = members.length > 5 ? Math.ceil(members.length / 2) * 165 + 'px' : ''
   draw()
 }
 function draw() {
   const board = $('.board')
   if (!board) return
-  const f = flow(),
+  const members = membersOf(),
+    active = selected()?.id,
     els = $$('.block'),
     box = {},
     W = board.clientWidth,
@@ -446,7 +462,7 @@ function draw() {
     ],
   }[count]
   els.forEach((el, i) => {
-    const n = f.members[i],
+    const n = members[i],
       point = points?.[i] || [i % 2 ? 0.75 : 0.25, (Math.floor(i / 2) + 0.5) / rows],
       w = el.offsetWidth * zoom,
       h = el.offsetHeight * zoom
@@ -461,8 +477,8 @@ function draw() {
     box[n.id] = { x, y, w, h }
   })
   let svg = ''
-  for (const [i, a] of f.members.entries())
-    for (const b of f.members.slice(i + 1)) {
+  for (const [i, a] of members.entries())
+    for (const b of members.slice(i + 1)) {
       const ab = allows(a, b),
         ba = allows(b, a)
       if (!ab && !ba) continue
@@ -482,7 +498,7 @@ function draw() {
         d = hor
           ? `M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`
           : `M${x1} ${y1} C${x1} ${my + sy * 15} ${x2} ${my - sy * 15} ${x2} ${y2}`
-      const c = [a.id, b.id].includes(f.selected) ? '#7774e8' : '#95a4bf'
+      const c = [a.id, b.id].includes(active) ? '#7774e8' : '#95a4bf'
       const cap = (x, y, dir, on) =>
         on
           ? `<path d="M-11 -4.5 -3 0 -11 4.5" transform="translate(${x} ${y}) rotate(${hor ? (dir * sx > 0 ? 0 : 180) : dir * sy * 90})" stroke="${c}" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/>`
@@ -555,14 +571,14 @@ function conversation(r, task) {
   const hasTeam = all.length > turns.length || turns.some(({ reply }) => isDispatch(reply))
   return { turns, all, hasTeam }
 }
-function dispatchHtml(job, f) {
+function dispatchHtml(job, members) {
   if (job.targets) return esc(job.answer)
   if (busy(job) && job.status !== 'waiting') return '正在派工…'
   try {
     const calls = JSON.parse(job.answer.trimStart().slice(6, -3).trim()).send
     return calls
       .map((call) => {
-        const member = person(call.to, f)
+        const member = members.find((n) => n.id === call.to)
         const link = member
           ? btn('show', icon('pop', 13) + esc(member.name), 'circlelink', member.id)
           : esc(call.to)
@@ -606,6 +622,8 @@ function failurePanel(request, reply, canRetry) {
 }
 function transcript({ n, t, r, f, old }, messages, expanded) {
   const turns = expanded ? messages.all : messages.turns
+  const members = membersOf(f, t)
+  const canForward = !old && members.some((m) => allows(n, m))
   const head = `<div class="box"><strong>${esc(t.name)}</strong><div class="fine remark">${esc(t.goal)}</div>
  ${r.note ? '<div class="rule"></div><strong>交接摘要</strong><div class="fine remark">' + esc(r.note) + '</div>' : ''}
  ${n.share ? '<small>共用上下文，当前只显示本任务的消息。</small>' : ''}</div>`
@@ -626,17 +644,19 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
             : ''
         let body = ''
         if (!dispatch) body = answerHtml(reply)
-        else if (expanded) body = dispatchHtml(reply, f)
+        else if (expanded) body = dispatchHtml(reply, members)
         else if (busy(reply)) body = '正在协作…'
         const forward =
-          !old && !dispatch && reply.status === 'done' && f.members.some((m) => allows(n, m))
+          canForward && !dispatch && reply.status === 'done'
             ? btn('forward', '转给同事', 'textlink compact', reply.id)
             : ''
+        const handled =
+          reply.needsReply && !old ? btn('handled', '标为已处理', 'textlink compact', reply.id) : ''
         const input = human
           ? `<div class="human"><small>你 · ${request.retryOf ? '重发 · ' : ''}${stamp(request)}</small><div class="bubble">${esc(request.text)}</div></div>`
           : `<div class="internal" data-chain="${esc(request.chain)}"><strong>${esc(request.source)} · ${stamp(request)}</strong><div class="prose">${formatted(readable(request))}</div></div>`
         return `${input}
- <div class="reply${expanded && dispatch ? ' dispatch' : ''}" data-chain="${esc(reply.chain)}">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(reply)}${btn('record', '详情', 'textlink compact', reply.id)}${forward}</div>
+ <div class="reply${expanded && dispatch ? ' dispatch' : ''}" data-chain="${esc(reply.chain)}">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(reply)}${handled}${btn('record', '详情', 'textlink compact', reply.id)}${forward}</div>
  ${branch}<div class="prose">${body || (busy(reply) ? '等待回复…' : '')}</div>${failurePanel(request, reply, human && !old)}</div></div>`
       })
       .join('')
@@ -674,6 +694,7 @@ function chat() {
     location = slot(id)
   const activeJob = lastJob(r),
     working = busy(activeJob),
+    waiting = !old && status(n, f, t.id)[1] === 'attention',
     auto = autoTalk[draftKey(c)] ?? true
   const draft = userText[draftKey(c)] || ''
   const previous = $('.chatlog'),
@@ -700,6 +721,7 @@ function chat() {
     : ''
   post('caption', {
     caption:
+      (waiting ? '【待你回复】' : '') +
       n.name +
       '   /   ' +
       t.name +
@@ -709,12 +731,12 @@ function chat() {
       (old ? '只读' : w.follow ? '跟随画布' : '固定'),
   })
   root.innerHTML = `<section class="chat">
- <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="optional">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(r)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
+ <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="${waiting ? '' : 'optional'}">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(r)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
  <div class="tools">${btn('pin', icon(old ? 'lock' : w.follow ? 'follow' : 'pin', 15) + (old ? '已归档' : w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'minor', id)}
  <span class="divider"></span>${btn('move', icon('screen', 16) + '屏 ' + ((location?.screen ?? 0) + 1), 'ghost pos', id, '移至其他显示器')}${ib('back', 'graph', '定位主画布') + ib('context', 'settings', '节点资料与会话设置', n.id)}</div></header>
  <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${rounds} 轮</span><div class="grow"></div>
  ${teamButton}${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
- ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle('本窗已固定，画布正在查看「' + taskOf().name + '」')} ${f.key === store.work ? btn('sync', '切到画布任务') : ''}</div>` : ''}
+ ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle((w.follow ? '跟随已暂停，画布正在查看其他团队「' : '本窗已固定，画布正在查看「') + taskOf().name + '」')} ${f.key === store.work && t.teamId === taskOf(f).teamId ? btn('sync', '切到画布任务') : ''}</div>` : ''}
  <div class="chat-scroll"><div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${showTeam ? '含协作过程' : old ? '会话存档' : '本次讨论'}</div>${transcript(c, messages, showTeam)}</div></div></div>
  ${
    old
@@ -755,6 +777,7 @@ function createBinding(k, n, f, t, r = current(n, t)) {
   store.windows[k] = { ...binding(n, f, t), sid: r.sid }
 }
 function launch(n, f, t, force = false, focus = false) {
+  if (!n || n.teamId !== taskOf(f, t)?.teamId) return
   let old = force ? null : focus ? matching(n, f)[0] : openFor(n, f, t)
   if (old) {
     post('focus', { id: old.id })
@@ -772,9 +795,10 @@ function launch(n, f, t, force = false, focus = false) {
 }
 function prepare(kind) {
   const f = flow(),
+    members = membersOf(f),
     keys = ['main'],
     wins = copy(store.windows)
-  for (const n of f.members) {
+  for (const n of members) {
     let x = openFor(n, f) || matching(n, f).find((y) => !resolve(y.id)?.old),
       k = x?.id || n.id
     if (!x && slot(k)) k = uid()
@@ -806,7 +830,7 @@ function prepare(kind) {
     add('main', 0, [0, 0, 1, 1])
     grid(keys.slice(1), 1, 0, keys.length > 5 ? 3 : 2)
   } else {
-    const lead = f.members.findIndex((n) => n.lead),
+    const lead = members.findIndex((n) => n.lead),
       work = keys.slice(1)
     if (lead >= 0) {
       add('main', 0, [0, 0, 0.61, 1])
@@ -971,9 +995,21 @@ function switchWindow(wid, f, member, t, r, follow = false) {
   dismissModal()
   save()
 }
+function activateTask(f, t) {
+  // A following window stays on its last matching task while another team is on the canvas.
+  const previous = taskOf(f)
+  if (previous.teamId !== t.teamId) {
+    for (const w of Object.values(store.windows)) {
+      if (w.flow !== f.key || !w.follow) continue
+      if (person(w.node, f)?.teamId === previous.teamId) w.task = previous.id
+    }
+  }
+  f.task = t.id
+}
 function chooseTask(k) {
-  if (!taskOf(flow(), k)) return
-  flow().task = k
+  const t = taskOf(flow(), k)
+  if (!t) return
+  activateTask(flow(), t)
   editing = false
   connect = ''
   dismissModal()
@@ -987,7 +1023,7 @@ function bindMenu(target, k) {
     target,
     `<div class="fine">此窗口 · ${esc(c.n.name)}</div>` +
       opt('fixed', '固定当前会话', '保留「' + t.name + '」，不随主画布切换', k, !w.follow, 'pin') +
-      opt('follow', '跟随画布', '随此工作流切换到对应任务的最新会话', k, w.follow, 'follow') +
+      opt('follow', '跟随画布', '只跟随同一团队的任务，切到其他团队时保留本窗', k, w.follow, 'follow') +
       (old ? '<div class="fine">跟随后将离开只读存档</div>' : '') +
       '<div class="rule"></div>' +
       opt('windowsFor', '在另一窗口打开其他任务', '当前窗口保持原样', k, false, 'pop'),
@@ -1001,6 +1037,7 @@ function topics(target, k, newWin) {
     target,
     `<div class="fine">${newWin ? '另开独立窗口' : '切换任务并固定此窗口'} · ${esc(n.name)}</div>` +
       f.tasks
+        .filter((x) => x.teamId === n.teamId)
         .map((x) =>
           opt(
             newWin ? 'otherWin' : 'goTopic',
@@ -1186,7 +1223,8 @@ function updateDocuments() {
 }
 function configure(n = null) {
   const f = flow(),
-    lead = n ? n.lead : !f.members.length
+    members = membersOf(f),
+    lead = n ? n.lead : !members.length
   const nodeId = n?.id || uid()
   const tool = n ? current(n).tool : 'Codex'
   form(
@@ -1194,7 +1232,10 @@ function configure(n = null) {
     `<div class="two">${field('成员名称', 'name', n?.name || '', 0, '例如 性能评委')}${select(n ? '新任务默认工具' : '运行工具', 'tool', n?.tool || tool, ['Codex', 'DeepSeek'])}</div>
  ${n ? `<div class="row fine">当前会话使用 ${tool}${btn('handoff', '换工具并交接', 'textlink', n.id)}</div>` : ''}
  <div class="two">${select('身份', 'role', lead ? '工头' : '打工仔', ['工头', '打工仔'])}${select('会话范围', 'scope', (n?.share ?? lead) ? '跨任务共用' : '每个任务独立', ['跨任务共用', '每个任务独立'])}</div>
- ${field('工作定位', 'job', n?.job || '', 2, '职责、交付内容和停止条件')}
+ <div class="field job-field">
+   <div class="spread"><label for="role-text">工作定位</label>${btn('expandRole', icon('fit', 14) + '展开编辑', 'textlink compact')}</div>
+   <textarea id="role-text" name="job" rows="6" maxlength="24000" placeholder="职责、交付内容和停止条件">${esc(n?.job)}</textarea>
+ </div>
  <div class="two">${field('工作目录', 'folder', n?.folder ?? '', 0, '留空使用独立空目录')}${select('目录权限', 'perm', n?.perm || '只读', ['只读', '允许写入'])}</div>
  <div class="row">${btn('directory', icon('folder', 14) + '选择目录', 'button compact')}<small>使用工具自身的权限模式。更换目录或权限后需开新会话。</small></div>
  <div class="field">
@@ -1206,9 +1247,9 @@ function configure(n = null) {
   <small>AI 可按需读取所选文件夹及子目录中的资料。单独选择的文件随消息发送，限 UTF-8 文本，合计 96 KB。</small>
   <div id="docs-error" class="err" role="alert"></div>
  </div>
- <div class="field">允许主动联系<div id="all" class="fine">工头可联系当前工作流的所有 AI。</div>
+ <div class="field">允许主动联系<div id="all" class="fine">工头可联系当前团队的所有 AI。</div>
  <div class="checks">${
-   f.members
+   members
      .filter((x) => x !== n)
      .map((x) => tick(x.id, x.name, n ? n.to.includes(x.id) : x.lead))
      .join('') || '<small>暂无其他成员</small>'
@@ -1218,7 +1259,8 @@ function configure(n = null) {
     (v) => {
       if (!v.name || !v.job) return msg('请填写名称和工作定位')
       const team = flow(f.key)
-      if (team.members.some((x) => x.id !== n?.id && x.name === v.name)) return msg('已存在同名成员')
+      const peers = membersOf(team)
+      if (peers.some((x) => x.id !== n?.id && x.name === v.name)) return msg('已存在同名成员')
       const rec = {
         name: v.name,
         tool: v.tool,
@@ -1228,7 +1270,7 @@ function configure(n = null) {
         folder: v.folder,
         perm: v.perm,
         docs: v.docs,
-        to: team.members.filter((x) => v[x.id]).map((x) => x.id),
+        to: peers.filter((x) => v[x.id]).map((x) => x.id),
       }
       if (n) {
         Object.assign(person(n.id, team), rec)
@@ -1237,12 +1279,13 @@ function configure(n = null) {
         const next = {
           ...rec,
           id: nodeId,
+          teamId: taskOf(team).teamId,
           runs: {},
-          color: ['qa', 'lean', 'dev', 'check'][team.members.length % 4],
+          color: ['qa', 'lean', 'dev', 'check'][peers.length % 4],
         }
         team.members.push(next)
         team.selected = next.id
-        team.members.forEach((o) => {
+        peers.forEach((o) => {
           delete o.x
           delete o.y
         })
@@ -1253,6 +1296,7 @@ function configure(n = null) {
       save()
     },
   )
+  $('.modal', overlay).classList.add('node-config')
   const input = $('#docs')
   input.dataset.node = nodeId
   input.dataset.picker = uid()
@@ -1274,6 +1318,16 @@ function configure(n = null) {
   }
   change()
 }
+function toggleRoleEditor() {
+  const modal = $('.node-config', overlay)
+  const expanded = modal.classList.toggle('role-large')
+  const control = $('[data-act=expandRole]', modal)
+  control.setAttribute('aria-expanded', String(expanded))
+  control.innerHTML = expanded ? icon('check', 14) + '完成编辑' : icon('fit', 14) + '展开编辑'
+  const input = $('#role-text', modal)
+  input.focus({ preventScroll: true })
+  input.scrollIntoView({ block: 'nearest' })
+}
 function confirmDelete(f) {
   const jobs = records.filter((j) => j.flow === f.key)
   if (jobs.some(busy)) {
@@ -1290,7 +1344,7 @@ function confirmDelete(f) {
   )
   $('[data-act=close]', $('.mfoot', overlay)).focus()
 }
-function editGroup(type, create) {
+function editGroup(type, create, templateId = '') {
   const group = type === 'flow',
     kind = group ? '工作流' : '任务',
     obj = create ? null : group ? flow() : taskOf()
@@ -1298,11 +1352,12 @@ function editGroup(type, create) {
     (create ? '新建' : '编辑') + kind,
     field(kind + '名称', 'name', obj?.name) +
       field(kind + '目标', 'goal', obj?.goal || '', 4, '说明目标、约束和希望获得的结果') +
-      (group
-        ? '<small>工作流保存团队成员和通信关系，可包含多项任务。</small>'
-        : '<small>使用当前工作流的成员配置。固定窗口保留原任务，跟随窗口自动切换。</small>'),
+      (create ? teamPicker(group, templateId) : ''),
     create ? '创建' : '保存',
-    (v) => {
+    ({ name, goal, template: choice }) => {
+      const v = { name, goal }
+      const template = templateById(choice)
+      if (choice && !template) return msg('模板已删除，请重新选择')
       if (!v.name || !v.goal) return msg('请填写名称和目标')
       if (!create) Object.assign(obj, v)
       else if (group) {
@@ -1311,22 +1366,18 @@ function editGroup(type, create) {
           key,
           ...v,
           task: 'initial',
-          members: [],
+          members: instantiateTeam(template),
           tasks: [{ id: 'initial', name: '初始讨论', no: 'T-001', goal: v.goal }],
         })
         store.work = key
-      } else {
-        const f = flow(),
-          t = { ...v, id: uid(), no: 'T-' + String(f.tasks.length + 1).padStart(3, '0') }
-        f.tasks.unshift(t)
-        f.task = t.id
-      }
+      } else addTask(flow(), v, template)
       editing = false
       connect = ''
       dismissModal()
       save()
     },
   )
+  if (create) initTeamPicker(group)
 }
 function edge(a, b) {
   if (!a || !b || a.id === b.id) return
@@ -1441,7 +1492,7 @@ function showRecord(k) {
     n = person(j.node, f),
     t = taskOf(f, j.task)
   dialog(
-    n.name + ' · ' + jobStates[j.status][0],
+    n.name + ' · ' + jobState(j)[0],
     `<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${j.forkedFrom ? kv('分支来源', j.forkedFrom) : ''}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
     (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
       btn('openRecord', '打开对应会话', 'primary', j.id),
@@ -1485,6 +1536,29 @@ function action(el) {
     ctx = home ? null : resolve(id)
   const [l, m] = k.split(':')
   switch (a) {
+    case 'expandRole':
+      toggleRoleEditor()
+      break
+    case 'templates':
+      templateLibrary()
+      break
+    case 'saveTemplate':
+      saveTeamTemplate()
+      break
+    case 'useTemplate':
+      editGroup('task', true, k)
+      break
+    case 'deleteTemplate':
+      confirmTemplateDelete(k)
+      break
+    case 'removeTemplate':
+      store.teamTemplates = store.teamTemplates.filter((t) => t.id !== k)
+      persist()
+      templateLibrary()
+      break
+    case 'handled':
+      command('handled', { jobId: k })
+      break
     case 'starter':
       starter()
       break
@@ -1678,7 +1752,7 @@ function action(el) {
       break
     case 'fit':
       zoom = 1
-      f.members.forEach((o) => {
+      membersOf(f).forEach((o) => {
         delete o.x
         delete o.y
       })
@@ -1724,7 +1798,7 @@ function action(el) {
       post('focus', { id: k })
       break
     case 'tile':
-      if (!f.members.length) {
+      if (!membersOf(f).length) {
         msg('请先创建 AI 成员')
         return
       }
@@ -1732,7 +1806,7 @@ function action(el) {
       break
     case 'layout':
       layoutDialog(
-        hw.slots.length === 1 && f.members.length
+        hw.slots.length === 1 && membersOf(f).length
           ? prepare(hw.screens.length > 1 ? 'dual' : 'one')
           : snapshot(),
       )
@@ -1796,7 +1870,7 @@ function action(el) {
     case 'follow': {
       const { n, f, r, t } = resolve(k)
       switchWindow(k, f, n, t, r, a === 'follow')
-      msg(a === 'follow' ? '已跟随此工作流的画布任务' : '已固定「' + t.name + '」')
+      msg(a === 'follow' ? '已跟随同一团队的画布任务' : '已固定「' + t.name + '」')
       break
     }
     case 'topics':
@@ -1809,6 +1883,7 @@ function action(el) {
     case 'otherWin': {
       const { n, f } = resolve(l),
         t = taskOf(f, m)
+      if (!t || t.teamId !== n.teamId) return
       if (a === 'goTopic') switchWindow(l, f, n, t, current(n, m))
       else {
         dismissModal()
@@ -1817,6 +1892,7 @@ function action(el) {
       break
     }
     case 'sync':
+      if (taskOf(ctx.f).teamId !== ctx.n.teamId) return
       switchWindow(id, ctx.f, ctx.n, taskOf(ctx.f), current(ctx.n, ctx.f.task))
       break
     case 'history':
@@ -1864,6 +1940,7 @@ document.addEventListener('click', (e) => {
     return
   }
   if (e.target === overlay) {
+    if ($('.role-large', overlay)) return toggleRoleEditor()
     dismissModal()
     connect = ''
     render()
@@ -1893,6 +1970,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.isComposing) return
   if (e.key === 'Escape') {
+    if ($('.role-large', overlay)) return toggleRoleEditor()
     dismissModal()
     editing = false
     connect = ''

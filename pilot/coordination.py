@@ -3,6 +3,16 @@ import json
 from pathlib import Path
 import re
 
+REPLY_MARKER = '[[AGP_NEEDS_REPLY]]'
+
+
+def split_reply(text):
+    """Only a standalone final line on a nonempty reply is a status signal."""
+    body, _, last = text.rstrip().rpartition('\n')
+    if last.strip() == REPLY_MARKER and body.strip() and not body.startswith('```agp'):
+        return body.rstrip(), True
+    return text, False
+
 
 def by_id(items, ident):
     for item in items:
@@ -14,9 +24,11 @@ def by_id(items, ident):
 def context(board, flow_id, task_id, node_id):
     flow = next(f for f in board['flows'] if f['key'] == flow_id)
     task = by_id(flow['tasks'], task_id)
-    node = by_id(flow['members'], node_id)
+    # Existing tasks and members without a teamId belong to the original team.
+    members = [m for m in flow['members'] if m.get('teamId') == task.get('teamId')]
+    node = by_id(members, node_id)
     run = node['runs']['*' if node['share'] else task_id][-1]
-    peers = [m for m in flow['members'] if m['id'] != node_id and
+    peers = [m for m in members if m['id'] != node_id and
              (node['lead'] or m['id'] in node['to'])]
     return flow, task, node, run, peers
 
@@ -96,7 +108,7 @@ def materials(cwd, names):
     return docs
 
 
-def build_prompt(ctx, cwd, source, text, auto, docs=None):
+def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True):
     flow, task, node, run, peers = ctx
     intro = {
         '工作流': flow['name'], '工作流目标': flow['goal'],
@@ -129,5 +141,10 @@ def build_prompt(ctx, cwd, source, text, auto, docs=None):
         instructions += '\n本轮请直接回答，不可转派。'
     if source == '协作回传':
         instructions += '\n以下是同事的独立反馈，请结合本次任务和原问题汇总，标明分歧和需要人做的决定。'
+    if facing_user:
+        instructions += (
+            '\n只有确实需要用户回答问题、补充信息、选择方案或确认后才能继续时，'
+            f'在给用户的最终答复末尾另起一行写 {REPLY_MARKER}。'
+            '普通完成报告、可选建议、反问、示例和派工消息都不要加此标记。')
     return '\n\n'.join([instructions, json.dumps(intro, ensure_ascii=False),
                         '来自' + source + '的本轮消息\n' + text])

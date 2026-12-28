@@ -9,7 +9,7 @@ import time
 import uuid
 
 from . import account, runtimes
-from .coordination import build_prompt, context, delegation, materials, workspace
+from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
 
 ACTIVE = ('running', 'waiting', 'stopping')
 BUDGET = 12
@@ -85,6 +85,10 @@ class Engine:
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev,
                                jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
                                bookmarks=True))
+            elif cmd == 'handled':
+                job = self.jobs.get(request['jobId'])
+                if job and job.get('needsReply'):
+                    self.update(job, needsReply=False)
             elif cmd == 'bookmark':
                 job = self.jobs.get(request['jobId'])
                 if not job or type(request.get('value')) is not bool:
@@ -280,7 +284,11 @@ class Engine:
         self.active[chain.id] = chain
         self.busy[sid] = chain.id
         retry = req.get('retryOf') if req.get('cmd') == 'retry' else None
+        pending = next((j for j in reversed(self.jobs.values())
+                        if j.get('needsReply') and j['sid'] == sid and j['task'] == chain.task), None)
         job = self._new(chain, ctx, '你', req['text'], targets, retry)
+        if pending:
+            self.update(pending, needsReply=False)
         if retry:
             self.emit(dict(kind='retried', target=source, retryOf=retry))
         elif not targets:
@@ -331,14 +339,15 @@ class Engine:
                     names = [chain.get(c['to'])[2]['name'] for c in calls]
                     answer = '由你指定协作 · ' + '、'.join(names)
                 else:
-                    answer = self._turn(chain, ctx, job, peers if can_send else set())
+                    answer = self._turn(chain, ctx, job, peers if can_send else set(), not ancestors)
                     if chain.auto and answer.startswith('```agp'):
                         self.update(job, answer=answer)
                     calls = delegation(answer, peers if can_send else set()) if chain.auto else []
                 if chain.stop.is_set():
                     raise InterruptedError('已停止')
                 if not calls:
-                    self.update(job, status='done', answer=answer)
+                    answer, requested = split_reply(answer)
+                    self.update(job, status='done', answer=answer, needsReply=requested and not ancestors)
                     return answer
                 self.update(job, status='waiting', answer=answer)
                 children = self._reserve(chain, calls, node['name'])
@@ -390,7 +399,7 @@ class Engine:
             return [(child, self._new(chain, child, source, request))
                     for child, request in children]
 
-    def _turn(self, chain, ctx, job, permissions):
+    def _turn(self, chain, ctx, job, permissions, facing_user):
         flow, task, node, run, peers = ctx
         sid = run['sid']
         cwd = workspace(self.directory, node)
@@ -408,7 +417,7 @@ class Engine:
         config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d],
                       on_limits=self._limits_updated, previous_turn=previous_turn)
         prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
-                              job['text'], bool(permissions), docs)
+                              job['text'], bool(permissions), docs, facing_user=facing_user)
 
         def track(provider_id, turn_id, model=None, effort=None):
             with self.lock:
@@ -425,7 +434,7 @@ class Engine:
             nonlocal last
             if text and time.monotonic() - last > .35:
                 last = time.monotonic()
-                self.update(job, answer=text)
+                self.update(job, answer=split_reply(text)[0])
 
         return self.runner(config, run['tool'], cwd, writable,
                            row[1] if row else '', prompt, chain.stop, track, progress)

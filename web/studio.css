@@ -409,6 +409,17 @@ small,
 .ok {
   --status: #138466;
 }
+.status.attention {
+  --status: #a44a09;
+  font-weight: 620;
+  background: #fff1d8;
+  padding: 1px 7px;
+  border-radius: 6px;
+  gap: 5px;
+}
+.attention:before {
+  background: #ec8518;
+}
 .run {
   --status: #2972db;
 }
@@ -1620,6 +1631,63 @@ small,
 .modal.wlayout {
   width: 940px;
 }
+.modal.node-config {
+  width: 800px;
+}
+.node-config .mcontent > * {
+  flex-shrink: 0;
+}
+.node-config .field #role-text {
+  min-height: 154px;
+  padding: 12px 14px;
+  line-height: 1.8;
+  font-size: 15px;
+}
+.node-config.role-large {
+  width: 980px;
+  height: min(88vh, 900px);
+}
+.role-large .mcontent > :not(.job-field),
+.role-large .mtop .ico,
+.role-large .mfoot {
+  display: none;
+}
+.role-large .mcontent,
+.role-large .job-field {
+  flex: 1;
+  min-height: 0;
+}
+.node-config.role-large .field #role-text {
+  flex: 1;
+  min-height: 0;
+  resize: none;
+  padding: 18px;
+  font-size: 16px;
+}
+.team-preview,
+#team-summary {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.team-preview .row + .row {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.template-list .layoutrow .grow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.team-preview summary {
+  cursor: pointer;
+  margin-top: 4px;
+  color: var(--action);
+  font-size: 12px;
+}
+.team-preview .bodycopy {
+  font-size: 13px;
+  margin-top: 4px;
+}
 .mtop,
 .mfoot {
   display: flex;
@@ -1880,7 +1948,7 @@ input[type='checkbox'] {
     padding: 6px 12px 13px;
   }
 }
-@container (max-width:510px) {
+@container (max-width:560px) {
   .block {
     width: 156px;
   }
@@ -1893,6 +1961,16 @@ input[type='checkbox'] {
   }
   .toolrow {
     justify-content: flex-end;
+  }
+}
+@container (max-width:380px) {
+  .toolrow > .row:first-child,
+  .toolrow svg {
+    display: none;
+  }
+  .toolrow :is(.minor, .button) {
+    font-size: 12px;
+    padding-inline: 7px;
   }
 }
 @media (max-width: 1240px) {

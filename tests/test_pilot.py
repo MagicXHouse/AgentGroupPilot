@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from pilot import references, runtimes
-from pilot.coordination import context, delegation, materials
+from pilot.coordination import REPLY_MARKER, context, delegation, materials, split_reply
 from pilot.engine import Engine
 
 
@@ -58,6 +58,78 @@ class PilotTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
         self.assertFalse(self.engine.busy)
         return list(self.engine.jobs.values())
+
+    def test_template_team_isolated_while_original_is_working(self):
+        started, release = threading.Event(), threading.Event()
+
+        def pause(prompt):
+            started.set()
+            return 'original' if release.wait(4) else 'timed out'
+
+        self.reply = pause
+        self.ask()
+        try:
+            self.assertTrue(started.wait(2))
+            saved = deepcopy(self.engine.board)
+            flow = saved['flows'][0]
+            flow['task'] = 'new'
+            flow['tasks'].append(dict(flow['tasks'][0], id='new', teamId='other'))
+            for original in flow['members'][:2]:
+                node = dict(original, id='copy-' + original['id'], teamId='other',
+                            to=['boss', 'copy-boss'], runs={
+                                '*' if original['share'] else 'new': [
+                                    dict(sid='fresh-' + original['id'], tool='Codex')]})
+                flow['members'].append(node)
+            self.engine.handle(dict(window='main', cmd='save', rev=1, board=saved))
+            self.assertEqual(self.events[-1]['kind'], 'board')
+            self.assertEqual([m['id'] for m in context(saved, 'f', 'a', 'boss')[4]], ['one', 'two'])
+            self.assertEqual([m['id'] for m in context(saved, 'f', 'new', 'copy-boss')[4]], ['copy-one'])
+            self.assertEqual([m['id'] for m in context(saved, 'f', 'new', 'copy-one')[4]], ['copy-boss'])
+            with self.assertRaises(ValueError):
+                context(saved, 'f', 'new', 'boss')
+            with self.assertRaises(ValueError):
+                self.ask('copy-boss', 'new', targets=['one'])
+        finally:
+            release.set()
+        self.assertEqual(self.finish()[0]['answer'], 'original')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_reply_required_only_for_final_human_answer(self):
+        answers = iter([send('one'), '请转告用户\n' + REPLY_MARKER, '请确认方案\r\n' + REPLY_MARKER + '\n'])
+        self.reply = lambda text: next(answers)
+        self.ask()
+        jobs = self.finish()
+        self.assertEqual([j.get('needsReply', False) for j in jobs], [False, False, True])
+        self.assertNotIn(REPLY_MARKER, self.calls[1][2])
+        self.assertIn(REPLY_MARKER, self.calls[2][2])
+        self.assertEqual(jobs[2]['answer'], '请确认方案')
+        self.assertNotIn(REPLY_MARKER, jobs[2]['text'])
+        self.assertFalse(self.engine.busy)
+        self.reply = lambda text: '收到'
+        self.ask(task='b')
+        self.finish()
+        self.assertTrue(jobs[2]['needsReply'])
+        self.ask()
+        self.finish()
+        self.assertFalse(jobs[2]['needsReply'])
+        self.assertEqual(jobs[2]['answer'], '请确认方案')
+
+    def test_mark_handled_is_persistent_and_does_not_call_model(self):
+        self.reply = lambda text: '选 A 还是 B？\n' + REPLY_MARKER
+        self.ask('one', auto=False)
+        job = self.finish()[0]
+        self.assertTrue(job['needsReply'])
+        self.engine.handle(dict(window='w', cmd='handled', jobId=job['id']))
+        self.assertFalse(self.events[-1]['job']['needsReply'])
+        reopened = Engine(self.path, self.events.append, self.run_cli)
+        self.addCleanup(reopened.close)
+        self.assertFalse(reopened.jobs[job['id']]['needsReply'])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_reply_marker_requires_a_separate_last_line(self):
+        for text in ('完成。', '什么是实例表？这是标题。', '示例 ' + REPLY_MARKER,
+                     '```\n' + REPLY_MARKER + '\n```', send('one') + '\n' + REPLY_MARKER):
+            self.assertEqual(split_reply(text), (text, False))
 
     def test_concurrent_reply_and_return_to_original_thread(self):
         barrier = threading.Barrier(2, timeout=2)
@@ -353,6 +425,7 @@ class PilotTests(unittest.TestCase):
 
     def test_delete_flow_cleans_cross_flow_layouts_and_persists(self):
         saved = deepcopy(self.engine.board)
+        saved['teamTemplates'] = [dict(name='Review', id='review', members=[dict(name='Reviewer')])]
         saved['flows'].append(dict(key='other', members=[], tasks=[]))
         saved['windows'] = {'dead': {'flow': 'f'}, 'live': {'flow': 'other'}}
         layout = dict(flow='other', wins=deepcopy(saved['windows']),
@@ -376,6 +449,7 @@ class PilotTests(unittest.TestCase):
         self.addCleanup(reopened.close)
         state = reopened.board
         self.assertEqual(state['work'], 'other')
+        self.assertEqual(state['teamTemplates'], saved['teamTemplates'])
         self.assertEqual(set(state['windows']), {'live'})
         self.assertEqual(len(state['presets']), 1)
         for item in [state['last'], *state['presets']]:

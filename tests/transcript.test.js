@@ -8,6 +8,7 @@ const vm = require('node:vm')
 const read = (name) => readFileSync(join(__dirname, '..', 'web', name), 'utf8')
 const stub = { addEventListener() {} }
 const page = vm.createContext({
+  crypto: require('node:crypto').webcrypto,
   URLSearchParams,
   location: { search: '' },
   window: stub,
@@ -65,6 +66,104 @@ function transcript(jobs, expanded = false, member = lead) {
   const view = page.conversation(r, t.id)
   return page.transcript({ n: member, t, r, f: { members: [lead, peer] } }, view, expanded)
 }
+
+test('template snapshots preserve directed links, positions and opt-in paths without live data', () => {
+  const a = {
+    ...lead,
+    tool: 'DeepSeek',
+    share: true,
+    job: '分工',
+    folder: 'private',
+    docs: 'notes',
+    perm: '允许写入',
+    x: 0.32,
+    y: 0.7,
+    to: [],
+    runs: { '*': [{ sid: 'old' }] },
+  }
+  const b = { ...peer, teamId: 'original', to: ['l', 'outside'] }
+  const members = page.snapshotTeam([a, b], false)
+  const template = { members, withPaths: false }
+  const [copied, worker] = page.instantiateTeam(template, 'new')
+  assert.notEqual(copied.id, a.id)
+  assert.notEqual(copied.id, members[0].id)
+  assert.deepEqual([...worker.to], [copied.id])
+  assert.equal(copied.teamId, 'new')
+  assert.equal(copied.tool, a.tool)
+  assert.equal(copied.job, a.job)
+  assert.equal(copied.x, a.x)
+  assert.equal(copied.y, a.y)
+  assert.doesNotMatch(JSON.stringify(template), /private|notes|允许写入|runs|original|outside/)
+  assert.equal(copied.folder, '')
+  assert.equal(copied.docs, '')
+  assert.equal(copied.perm, '只读')
+  assert.deepEqual(Object.keys(copied.runs), [])
+  const withPaths = page.instantiateTeam({ members: page.snapshotTeam([a], true), withPaths: true })[0]
+  assert.equal(withPaths.folder, a.folder)
+  assert.equal(withPaths.docs, a.docs)
+  assert.equal(withPaths.perm, '只读')
+  worker.to.length = 0
+  assert.deepEqual([...members[1].to], [members[0].id])
+})
+
+test('template tasks isolate sessions, follow within the team and preserve pinned windows', () => {
+  const original = { id: 'original', name: 'Original' }
+  const f = {
+    key: 'flow',
+    tasks: [original],
+    task: original.id,
+    members: [
+      { ...lead, share: true, to: [], tool: 'Codex', runs: {} },
+      { ...peer, share: false, tool: 'DeepSeek', runs: {} },
+    ],
+  }
+  const windows = {}
+  page.testBoard = { work: f.key, flows: [f], windows }
+  vm.runInContext('store=testBoard;records=[];seed()', page)
+  const [boss, worker] = f.members
+  const firstSid = boss.runs['*'][0].sid
+  windows.pinned = { flow: f.key, node: boss.id, task: original.id, sid: firstSid, follow: false }
+  windows.follow = { flow: f.key, node: worker.id, task: original.id, follow: true }
+  const template = { members: page.snapshotTeam(f.members, false) }
+  page.addTask(f, { name: 'Same team' })
+  page.seed()
+  const lastOriginal = f.task
+  assert.equal(page.resolve('follow').t.id, lastOriginal)
+  page.addTask(f, { name: 'Fresh team' }, template)
+  page.seed()
+  const freshTask = f.tasks[0]
+  const [freshLead, freshWorker] = vm.runInContext('membersOf()', page)
+  assert.notEqual(freshLead.runs['*'][0].sid, firstSid)
+  assert.equal(page.resolve('pinned').r.sid, firstSid)
+  assert.equal(page.resolve('pinned').t.id, original.id)
+  assert.equal(page.resolve('follow').t.id, lastOriginal)
+  assert.equal(worker.runs[f.task], undefined)
+  assert.equal(freshWorker.runs[original.id], undefined)
+  assert.equal(vm.runInContext('allows(selected(),flow().members[1])', page), false)
+  page.addTask(f, { name: 'Another task' })
+  page.seed()
+  assert.equal(freshTask.teamId, f.tasks[0].teamId)
+  assert.equal(f.members.length, 4)
+  assert.equal(Object.keys(freshLead.runs).length, 1)
+  assert.equal(Object.keys(freshWorker.runs).length, 2)
+  page.activateTask(f, original)
+  assert.equal(page.resolve('follow').t.id, original.id)
+  assert.equal(vm.runInContext('selected()', page), boss)
+})
+
+test('an outstanding direct question remains visible after peer traffic', () => {
+  const question = { ...request, answer: '请确认', needsReply: true }
+  const peerJob = { ...request, id: 'indirect', source: '老师', chain: 'other', answer: '已协作' }
+  const html = transcript([question, peerJob])
+  assert.match(html, /待你回复/)
+  assert.match(html, /data-act="handled"/)
+  const n = { ...lead, share: true, runs: { '*': [{ sid: 's' }] } }
+  assert.equal(page.status(n, { task: 'task' })[0], '待你回复')
+  assert.equal(page.status(n, { task: 'other' })[0], '待命')
+  question.needsReply = false
+  assert.equal(page.status(n, { task: 'task' })[0], '已回复')
+  assert.doesNotMatch(transcript([question]), /待你回复|标为已处理/)
+})
 
 test('one question and the final response survive multiple rounds of delegation', () => {
   const jobs = [assign, work, { ...assign, id: 'middle', source: '协作回传', text: final.text }, final]
