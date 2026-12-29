@@ -1,5 +1,8 @@
 'use strict'
 Object.assign(paths, {
+  pauseFlow: 'M8 5v14M16 5v14',
+  resumeFlow: 'M6 4l13 8-13 8Z',
+  stopFlow: 'M5 5h14v14H5z',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
   bookmark: 'M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z',
   bottom: 'M12 3v13m-6-6 6 6 6-6M5 21h14',
@@ -67,18 +70,20 @@ let store = null,
   account = {},
   turnBudget,
   runtimeHealth = null,
+  flowModes = null,
   canBookmark = false,
   refreshTimer
 const jobStates = {
   running: ['工作中', 'run'],
   waiting: ['等回传', 'run'],
+  paused: ['已暂停', 'warn'],
   done: ['已回复', 'ok'],
   failed: ['未完成', 'warn'],
   stopped: ['已停止', 'dim'],
   stopping: ['停止中', 'warn'],
   unknown: ['待核对', 'warn'],
 }
-const busy = (j) => j && ['running', 'waiting', 'stopping'].includes(j.status)
+const busy = (j) => j && ['running', 'waiting', 'paused', 'stopping'].includes(j.status)
 const jobState = (j) =>
   j.needsReply && j.status === 'done' ? ['待你回复', 'attention'] : jobStates[j.status]
 const sessionJobs = (r, t) => records.filter((j) => j.sid === r.sid && (!t || j.task === t))
@@ -345,12 +350,41 @@ function showAccount() {
     if (r) model.textContent = model.title = sessionModel(r)
   }
 }
+const flowMode = (f) => flowModes?.[f.key] || 'running'
+const flowPaused = (f) => flowMode(f) === 'paused'
+function flowControls(f) {
+  if (!flowModes) return ''
+  const mode = flowMode(f), paused = flowPaused(f), stopping = mode === 'stopping'
+  const jobs = records.filter((j) => j.flow === f.key && busy(j))
+  const swaps = (handoffs || []).filter((h) => h.flow === f.key)
+  const groups = new Set(jobs.map((j) => j.chain)).size + swaps.length
+  const finishing = jobs.filter((j) => j.status === 'running' && !j.chatOnly).length +
+    swaps.filter((h) => h.stage !== '等待工作流继续').length
+  const status = stopping ? '正在停止' : paused
+    ? finishing ? '暂停中 · 等本轮完成' : '已暂停'
+    : mode === 'stopped' ? '已停止' : groups ? '运行中' : '就绪'
+  const desc = paused ? '继续未完成的派工、汇总和交接' : '让本轮完成，暂停此工作流的后续派工、汇总和交接'
+  const act = paused ? 'resumeFlow' : 'pauseFlow'
+  return `<section class="flow-controls ${mode}" aria-label="工作流控制">
+    <div class="spread" role="status"><span>${status}</span><small>${groups ? groups + ' 组' : ''}</small></div>
+    <div class="row"><button type="button" data-act="${act}" data-k="${esc(f.key)}" title="${desc}" ${stopping ? 'disabled' : ''}>
+      ${icon(act, 15)}${paused ? '继续' : '暂停'}</button>
+    <button type="button" data-act="stopFlow" data-k="${esc(f.key)}" title="停止此工作流全部任务的协作和交接" ${stopping || (!groups && !paused) ? 'disabled' : ''}>${icon('stopFlow', 14)}停止</button></div>
+    ${paused ? '<small>退出主程序后无法从暂停处继续</small>' : ''}</section>`
+}
+function confirmStopFlow(f) {
+  dialog('停止整个工作流？',
+    `<strong>${esc(f.name)}</strong><div class="fine">将中断此工作流所有任务中的协作、单聊和交接，放弃待派工及待汇总的进度。其他工作流不受影响。</div>
+    <div class="box">已保存的回复和文件修改会保留。停止后不能从暂停处继续，可以重新发消息。</div>`,
+    btn('close', '取消') + btn('confirmStopFlow', '停止工作流', 'button stop', f.key))
+}
 function rail() {
   const f = flow()
   const members = membersOf(f)
   return `<aside class="rail">
  <div class="brand">${mark}AgentGroupPilot</div>
  ${btn('flows', icon('layers', 18) + `<span class="grow"><small>工作流</small>${narrowTitle(f.name)}</span>` + icon('down', 15), 'workflow wide')}
+ ${flowControls(f)}
  <div class="railgroup"><div class="sectiontitle"><span>任务　${f.tasks.length}</span>${ib('newtask', 'plus', '新建任务')}</div>
  ${f.tasks.map((t) => btn('task', `<span class="dot ${records.some((j) => j.task === t.id && j.flow === f.key && busy(j)) ? 'run' : 'dim'}"></span>${narrowTitle(t.name, 'grow')}`, 'cardrow ' + (f.task === t.id ? 'current' : ''), t.id, t.goal)).join('')}</div>
  <div class="railgroup"><div class="sectiontitle"><span>独立窗口　${members.reduce((a, n) => a + matching(n).length, 0)} 个</span>${ib('layout', 'windows', '管理独立窗口')}</div>
@@ -604,7 +638,8 @@ function conversation(r, task) {
 }
 function dispatchHtml(job, members) {
   if (job.targets) return esc(job.answer)
-  if (busy(job) && job.status !== 'waiting') return '正在派工…'
+  if (job.status === 'running') return '正在派工…'
+  if (job.status === 'stopping') return '正在停止…'
   try {
     const calls = JSON.parse(job.answer.trimStart().slice(6, -3).trim()).send
     return calls
@@ -641,7 +676,7 @@ function retryWarning(request, reply) {
 function failurePanel(request, reply, canRetry) {
   if (!reply.error) return ''
   const error = failureText(reply)
-  if (!canRetry || !['failed', 'stopped', 'unknown'].includes(reply.status))
+  if (!canRetry || request.chatOnly || !['failed', 'stopped', 'unknown'].includes(reply.status))
     return `<div class="err">${esc(error)}</div>`
   if (records.some((j) => j.retryOf === request.id))
     return '<div class="fine">这条消息已重发，原始错误可在详情查看。</div>'
@@ -654,7 +689,7 @@ function failurePanel(request, reply, canRetry) {
 function transcript({ n, t, r, f, old }, messages, expanded) {
   const turns = expanded ? messages.all : messages.turns
   const members = membersOf(f, t)
-  const canForward = !old && members.some((m) => allows(n, m))
+  const canForward = !old && !flowPaused(f) && members.some((m) => allows(n, m))
   const head = `<div class="box"><strong>${esc(t.name)}</strong><div class="fine remark">${esc(t.goal)}</div>
  ${r.verified
     ? `<details class="handoff-summary" ${turns.length ? '' : 'open'}><summary>交接摘要 · 双方已确认</summary><div class="prose">${formatted(r.note)}</div></details>`
@@ -676,7 +711,8 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
             ? '<div class="branch-note">原会话被占用，已保留上下文并在新分支继续。后续消息不会同步到原会话。</div>'
             : ''
         let body = ''
-        if (!dispatch) body = answerHtml(reply)
+        if (reply.status === 'paused' && (!expanded || !dispatch)) body = '工作流已暂停 · ' + esc(reply.pauseReason)
+        else if (!dispatch) body = answerHtml(reply)
         else if (expanded) body = dispatchHtml(reply, members)
         else if (busy(reply)) body = '正在协作…'
         const forward =
@@ -728,7 +764,8 @@ function chat() {
   const activeJob = lastJob(r),
     working = busy(activeJob),
     waiting = !old && status(n, f, t.id)[1] === 'attention',
-    auto = autoTalk[draftKey(c)] ?? true
+    paused = flowPaused(f),
+    auto = !paused && (autoTalk[draftKey(c)] ?? true)
   const draft = userText[draftKey(c)] || ''
   const previous = $('.chatlog'),
     priorTop = previous?.scrollTop || 0,
@@ -754,7 +791,7 @@ function chat() {
     : ''
   post('caption', {
     caption:
-      (waiting ? '【待你回复】' : '') +
+      (paused ? '【工作流暂停】' : waiting ? '【待你回复】' : '') +
       n.name +
       '   /   ' +
       t.name +
@@ -770,14 +807,15 @@ function chat() {
  <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${rounds} 轮</span><div class="grow"></div>
  ${teamButton}${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
  ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle((w.follow ? '跟随已暂停，画布正在查看其他团队「' : '本窗已固定，画布正在查看「') + taskOf().name + '」')} ${f.key === store.work && t.teamId === taskOf(f).teamId ? btn('sync', '切到画布任务') : ''}</div>` : ''}
+ ${paused ? `<div class="msgband flow-notice">${icon('pauseFlow', 15)}工作流已暂停 · ${working ? '本轮结束后暂不派工或汇总' : '空闲成员可只读单聊'}${btn('back', '主画布')}</div>` : ''}
  <div class="chat-scroll"><div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${showTeam ? '含协作过程' : old ? '会话存档' : '本次讨论'}</div>${transcript(c, messages, showTeam)}</div></div></div>
  ${
    old
      ? `<div class="row archived">${icon('lock', 16)} 旧会话仅供查阅　${btn('openLatest', '另开当前会话', 'button compact')}</div>`
      : `<div class="compose"><div class="write"><textarea id="say" maxlength="24000" placeholder="给${esc(n.name)}发消息…" aria-label="输入消息">${esc(draft)}</textarea>
- <div class="row">${btn('context', icon('folder', 15) + '工作资料', 'ghost', n.id)}<span class="grow"></span><label class="chk"><input type="checkbox" id="auto" ${auto ? 'checked' : ''}>允许协作</label>
+ <div class="row">${btn('context', icon('folder', 15) + '工作资料', 'ghost', n.id)}<span class="grow"></span>${paused ? '<span class="chk">' + icon('lock', 14) + '只读单聊</span>' : `<label class="chk"><input type="checkbox" id="auto" ${auto ? 'checked' : ''}>允许协作</label>`}
  ${working ? btn('stop', '停止协作', 'stop button', activeJob.chain) : btn('send', icon('send', 18), 'primary send', '', '发送消息')}</div></div>
- <div class="dockhint">${working ? '此会话正在运行 · 停止会中断本次关联的所有成员' : auto ? `可联系授权成员 · 全队最多 ${turnBudget} 轮 · Enter 发送` : '仅此 AI 回复 · Enter 发送 · Shift + Enter 换行'}</div></div>`
+ <div class="dockhint">${paused && working ? '在主画布继续工作流 · 停止会中断本次协作' : working ? '此会话正在运行 · 停止会中断本次关联的所有成员' : auto ? `可联系授权成员 · 全队最多 ${turnBudget} 轮 · Enter 发送` : '仅此 AI 回复 · Enter 发送 · Shift + Enter 换行'}</div></div>`
  }
  </section>`
   const log = $('.chatlog')
@@ -1132,6 +1170,7 @@ function transfer(k, manual = false) {
     sid = r.sid
   const active = handoffFor(sid)
   if (active) return showHandoff(active)
+  if (flowPaused(f)) return msg('请先继续工作流再交接')
   if (records.some((j) => j.flow === f.key && busy(j) && (j.task === t.id ||
       (n.share && taskOf(f, j.task)?.teamId === t.teamId))))
     return msg('相关任务仍在协作，请等它完成再交接')
@@ -1155,6 +1194,7 @@ function transfer(k, manual = false) {
  <div class="fine row">${icon('lock', 15)} 旧会话只读保留，确认后新旧会话分窗对照。</div>`,
     '确认接手并对照',
     (v) => {
+      if (flowPaused(f)) return msg('请先继续工作流再交接')
       if (!v.note) return msg('请先填写交接摘要')
       const team = flow(f.key),
         member = team && person(n.id, team)
@@ -1442,12 +1482,14 @@ function doSend() {
     sid: c.r.sid,
     text,
     rev: revision,
-    auto: $('#auto').checked,
+    auto: !flowPaused(c.f) && !!$('#auto')?.checked,
+    chatOnly: flowPaused(c.f),
     draft: draftKey(c),
   })
 }
 function retryMessage(c, key, edit) {
   if (!c || c.old) return msg('旧会话只读')
+  if (flowPaused(c.f)) return msg('请先继续工作流再重试')
   if (busy(lastJob(c.r))) return msg('请等当前回复完成再重试')
   const turn = conversation(c.r, c.t.id).turns.find((x) => x.request.id === key)
   if (!turn) return msg('会话已变更，请重新选择消息')
@@ -1483,6 +1525,7 @@ function retryMessage(c, key, edit) {
   if (edit) $('textarea', overlay).focus()
 }
 function forwardToPeers(c, job) {
+  if (flowPaused(c.f)) return msg('请先继续工作流再转发')
   if (c.old || busy(lastJob(c.r))) return msg('请先结束当前协作')
   const peers = c.f.members.filter((m) => allows(c.n, m))
   form(
@@ -1706,6 +1749,17 @@ function action(el) {
       })
       break
     }
+    case 'pauseFlow':
+    case 'resumeFlow':
+      if (home && k === f.key) command(a, { flow: k })
+      break
+    case 'stopFlow':
+      if (home && k === f.key) confirmStopFlow(f)
+      break
+    case 'confirmStopFlow':
+      dismissModal()
+      if (home && k === f.key) command('stopFlow', { flow: k })
+      break
     case 'flows':
       menu(
         el,
@@ -1715,7 +1769,7 @@ function action(el) {
               opt(
                 'work',
                 x.name,
-                x.tasks.length + ' 项任务 · ' + x.members.length + ' 位成员',
+                (flowPaused(x) ? '已暂停 · ' : '') + x.tasks.length + ' 项任务 · ' + x.members.length + ' 位成员',
                 x.key,
                 f === x,
                 'layers',
@@ -2141,6 +2195,7 @@ function sync(event) {
       showAccount()
       return
     case 'hello':
+      flowModes = packet.flowModes || null
       handoffs = packet.handoffs || null
       canBookmark = !!packet.bookmarks
       // A window opened before the desktop service restarts still uses the old limit.
@@ -2164,7 +2219,14 @@ function sync(event) {
         refreshTimer = setInterval(() => command('refreshAccount'), 5 * 60 * 1000)
       }
       break
+    case 'flowState':
+      if (!flowModes || !store) return
+      flowModes[packet.flow] = packet.mode
+      if (!home && resolve(id)?.f.key !== packet.flow) return
+      if (home && packet.flow === store.work && packet.mode === 'stopped') msg('工作流已停止，可重新发送消息')
+      break
     case 'flowDeleted':
+      if (flowModes) delete flowModes[packet.flow]
       records = records.filter((j) => j.flow !== packet.flow)
       store = packet.board
       revision = packet.rev

@@ -40,6 +40,44 @@ function fixture(wid = 'main') {
   return { run, posts, overlay, root }
 }
 
+test('workflow actions target this board only and require confirmation to stop', () => {
+  const { run, posts, overlay } = fixture()
+  assert.equal(run('flowControls(flow())'), '')
+  run(`flowModes = {}
+    const clickFlow = (act, k = 'team') => action({dataset:{act,k}})
+    records = [{ flow:'team', chain:'first', status:'running' },
+               { flow:'team', chain:'first', status:'waiting' },
+               { flow:'other', chain:'other', status:'running' }]`)
+  assert.match(run('flowControls(flow())'), /1 组/)
+  run("clickFlow('pauseFlow')")
+  assert.equal(posts.at(-1).cmd, 'pauseFlow')
+  assert.match(run("flowModes.team = 'paused'; flowControls(flow())"), /等本轮完成/)
+  assert.match(run("records[0].status = 'paused'; flowControls(flow())"), /已暂停/)
+  run("clickFlow('resumeFlow')")
+  assert.equal(posts.at(-1).cmd, 'resumeFlow')
+  const n = posts.length
+  run("clickFlow('stopFlow')")
+  assert.match(overlay.innerHTML, /所有任务/)
+  assert.equal(posts.length, n)
+  run("clickFlow('confirmStopFlow', 'other')")
+  assert.equal(posts.length, n)
+  run("clickFlow('stopFlow'); clickFlow('confirmStopFlow')")
+  assert.deepEqual(posts.at(-1), { op: 'pilot', cmd: 'stopFlow', flow: 'team' })
+})
+
+test('a paused pane sends only explicit read-only chat even with an outdated checkbox', () => {
+  const { run, posts } = fixture('a')
+  run(`flowModes = { team: 'paused' }
+    document.querySelector = (s) => s === '#say' ? {value:'discuss'} : {checked:true}
+    doSend()`)
+  assert.equal(posts.at(-1).cmd, 'send')
+  assert.equal(posts.at(-1).auto, false)
+  assert.equal(posts.at(-1).chatOnly, true)
+  run(`flowModes.team = 'running'; doSend()`)
+  assert.equal(posts.at(-1).auto, true)
+  assert.equal(posts.at(-1).chatOnly, false)
+})
+
 test('an automatic handoff asks the engine first, while manual mode still offers an editable summary', () => {
   const { run, posts, overlay } = fixture()
   run("transfer('n')")

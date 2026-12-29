@@ -12,7 +12,7 @@ from . import account, codex_path, runtimes
 from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
 from .handoff import Handoff
 
-ACTIVE = ('running', 'waiting', 'stopping')
+ACTIVE = ('running', 'waiting', 'paused', 'stopping')
 BUDGET = 100
 
 
@@ -24,6 +24,7 @@ class Chain:
     def __init__(self, board, flow, task, auto):
         self.id, self.stop = uid(), threading.Event()
         self.board, self.flow, self.task, self.auto = board, flow, task, auto
+        self.chat_only = False
         self.remaining = BUDGET
 
     def get(self, node):
@@ -35,6 +36,8 @@ class Engine:
         self.directory, self.emit, self.runner = Path(directory), emit, runner
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.flow_changed = threading.Condition(self.lock)
+        self.flow_modes = {}
         self.active, self.busy, self.threads = {}, {}, set()
         self.handoffs = {}
         self.account_info = {}
@@ -88,11 +91,19 @@ class Engine:
         with self.lock:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev, turnBudget=BUDGET,
+                               flowModes=self.flow_modes.copy(),
                                handoffs=[h.snapshot() for h in self.handoffs.values()],
                                jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
                                bookmarks=True, runtimeCheck=True))
+            elif cmd in ('pauseFlow', 'resumeFlow', 'stopFlow'):
+                if source != 'main' or not self.board or request['flow'] != self.board['work'] or not request['flow']:
+                    raise ValueError('请在主画布核对当前工作流后再操作。')
+                self._control_flow(request['flow'], cmd)
             elif cmd == 'handoff':
+                if self.flow_modes.get(request['flow']) in ('paused', 'stopping'):
+                    raise ValueError('工作流暂停或停止中，暂时不能发起交接。')
                 handoff = Handoff(self, request)
+                self._begin_flow(handoff.flow)
                 worker = threading.Thread(target=handoff.run, daemon=True)
                 self.handoffs[handoff.id] = handoff
                 self.threads.add(worker)
@@ -132,16 +143,80 @@ class Engine:
             elif cmd == 'stop':
                 chain = self.active.get(request['chain'])
                 if chain:
-                    chain.stop.set()
-                    for job in self.jobs.values():
-                        if job['chain'] == chain.id and job['status'] in ACTIVE:
-                            self.update(job, status='stopping')
+                    self._stop_chains([chain])
             elif cmd in ('send', 'retry'):
                 if request['rev'] != self.rev:
                     raise ValueError('配置有变化，请核对后再发送')
                 if cmd == 'retry':
                     request = self._retry_request(request)
                 self.start(request, source)
+
+    def _set_mode(self, key, mode):
+        if mode == 'running':
+            self.flow_modes.pop(key, None)
+        else:
+            self.flow_modes[key] = mode
+        self.emit(dict(kind='flowState', flow=key, mode=mode))
+        self.flow_changed.notify_all()
+
+    def _begin_flow(self, key):
+        if self.flow_modes.get(key) == 'stopped':
+            self._set_mode(key, 'running')
+
+    def finish_flow_stop(self, key):
+        if (self.flow_modes.get(key) == 'stopping'
+                and not any(c.flow == key for c in self.active.values())
+                and not any(h.flow == key for h in self.handoffs.values())):
+            self._set_mode(key, 'stopped')
+
+    def _stop_chains(self, chains):
+        ids = {c.id for c in chains}
+        for chain in chains:
+            chain.stop.set()
+        self.flow_changed.notify_all()
+        for job in self.jobs.values():
+            if job['chain'] in ids and job['status'] in ACTIVE:
+                self.update(job, status='stopping')
+
+    def _control_flow(self, key, cmd):
+        mode = self.flow_modes.get(key)
+        if mode == 'stopping':
+            return
+        chains = [c for c in self.active.values() if c.flow == key]
+        if cmd == 'pauseFlow':
+            if mode != 'paused':
+                self._set_mode(key, 'paused')
+        elif cmd == 'resumeFlow':
+            if mode == 'paused':
+                if any(c.chat_only for c in chains):
+                    raise ValueError('请等暂停期间的单聊完成，再继续工作流。')
+                self._set_mode(key, 'running')
+        else:
+            self._set_mode(key, 'stopping')
+            self._stop_chains(chains)
+            for handoff in self.handoffs.values():
+                if handoff.flow == key:
+                    handoff.cancel()
+            self.finish_flow_stop(key)
+
+    def wait_for_flow(self, key, stop, on_pause):
+        """Called with the engine lock. Waiting releases it, including nested acquisitions."""
+        if not stop.is_set() and self.flow_modes.get(key) == 'paused':
+            on_pause()
+            self.flow_changed.wait_for(lambda: stop.is_set() or self.flow_modes.get(key) != 'paused')
+        if stop.is_set():
+            raise InterruptedError('已停止')
+
+    def _checkpoint(self, chain, job, reason):
+        if chain.chat_only:
+            if chain.stop.is_set():
+                raise InterruptedError('已停止')
+            return
+        before = job['status']
+        self.wait_for_flow(chain.flow, chain.stop,
+                           lambda: self.update(job, status='paused', pauseReason=reason))
+        if job['status'] == 'paused':
+            self.update(job, status=before, pauseReason='')
 
     def _check_runtime(self):
         # Probe the selected Codex session (or another Codex member of this team).
@@ -297,6 +372,7 @@ class Engine:
         for jid in ids:
             del self.jobs[jid]
         self.rev, self.board = rev + 1, board
+        self.flow_modes.pop(key, None)
         self.emit(dict(kind='flowDeleted', flow=key, closed=closed, board=board, rev=self.rev))
 
     def _store(self, board, rev, *, codex_repaired=False):
@@ -343,6 +419,8 @@ class Engine:
         if (not original or original['source'] != '你'
                 or any(original[k] != req[k] for k in ('flow', 'node', 'task', 'sid'))):
             raise ValueError('请在原来的任务和会话中重试')
+        if original.get('chatOnly'):
+            raise ValueError('暂停时的单聊仅限只读，请核对后另发新消息。')
         jobs = [j for j in self.jobs.values() if j['chain'] == original['chain']]
         last = next(j for j in reversed(jobs) if j['sid'] == original['sid'])
         if jobs[0] is not original or last['status'] not in ('failed', 'unknown', 'stopped'):
@@ -356,6 +434,16 @@ class Engine:
         if any(h.covers(req['flow'], req['task']) for h in self.handoffs.values()):
             raise ValueError('此任务有成员正在交接，请等交接结束再发送。')
         chain = Chain(self.board, req['flow'], req['task'], bool(req['auto']))
+        mode = self.flow_modes.get(chain.flow)
+        if mode == 'stopping':
+            raise ValueError('工作流正在停止，请稍后再试。')
+        if mode == 'paused':
+            if (req.get('cmd') != 'send' or not req.get('chatOnly') or chain.auto
+                    or req.get('targets') is not None):
+                raise ValueError('工作流已暂停，只能与空闲成员单聊。请继续工作流后再派工。')
+            chain.chat_only = True
+        elif req.get('chatOnly'):
+            raise ValueError('工作流状态已变化，请核对发送选项。')
         ctx = chain.get(req['node'])
         sid = ctx[3]['sid']
         if sid != req['sid']:
@@ -373,13 +461,14 @@ class Engine:
                     or not set(targets).issubset(allowed)):
                 raise ValueError('请选择 1 至 6 位允许联系的同事')
             chain.auto = False
+        self._begin_flow(chain.flow)
         self.active[chain.id] = chain
         self.busy[sid] = chain.id
         retry = req.get('retryOf') if req.get('cmd') == 'retry' else None
         pending = next((j for j in reversed(self.jobs.values())
                         if j.get('needsReply') and j['sid'] == sid and j['task'] == chain.task), None)
         job = self._new(chain, ctx, '你', req['text'], targets, retry)
-        if pending:
+        if pending and not chain.chat_only:
             self.update(pending, needsReply=False)
         if retry:
             self.emit(dict(kind='retried', target=source, retryOf=retry))
@@ -400,6 +489,8 @@ class Engine:
             job = dict(id=uid(), chain=chain.id, flow=chain.flow, task=chain.task, node=node['id'],
                        sid=run['sid'], tool=run['tool'], source=source, text=text, targets=targets,
                        answer='', error='', at=time.time(), status='running', auto=chain.auto)
+            if chain.chat_only:
+                job['chatOnly'] = True
             if retry:
                 job['retryOf'] = retry
             if not targets:
@@ -418,6 +509,7 @@ class Engine:
                 self.active.pop(chain.id, None)
                 self.busy = {k: v for k, v in self.busy.items() if v != chain.id}
                 self.threads.discard(threading.current_thread())
+                self.finish_flow_stop(chain.flow)
                 self._save_codex_if_idle()
 
     def _branch(self, chain, ctx, job, ancestors):
@@ -436,14 +528,17 @@ class Engine:
                     if chain.auto and answer.startswith('```agp'):
                         self.update(job, answer=answer)
                     calls = delegation(answer, peers if can_send else set()) if chain.auto else []
-                if chain.stop.is_set():
-                    raise InterruptedError('已停止')
-                if not calls:
-                    answer, requested = split_reply(answer)
-                    self.update(job, status='done', answer=answer, needsReply=requested and not ancestors)
-                    return answer
-                self.update(job, status='waiting', answer=answer)
-                children = self._reserve(chain, calls, node['name'])
+                with self.lock:
+                    if chain.stop.is_set():
+                        raise InterruptedError('已停止')
+                    if not calls:
+                        answer, requested = split_reply(answer)
+                        self.update(job, status='done', answer=answer,
+                                    needsReply=requested and not ancestors and not chain.chat_only)
+                        return answer
+                    self.update(job, status='waiting', answer=answer)
+                    self._checkpoint(chain, job, '待派工')
+                    children = self._reserve(chain, calls, node['name'])
                 with ThreadPoolExecutor(max_workers=len(children)) as group:
                     pending = []
                     for child, work in children:
@@ -459,9 +554,11 @@ class Engine:
                 feedback = json.dumps(results, ensure_ascii=False)
                 if len(feedback) > 96000:
                     raise ValueError('回传内容超过 96000 字，请查看原对话后手动处理')
-                prior = job
-                job = self._new(chain, ctx, '协作回传', feedback)
-                self.update(prior, status='done')
+                with self.lock:
+                    self._checkpoint(chain, job, '待汇总')
+                    prior = job
+                    job = self._new(chain, ctx, '协作回传', feedback)
+                    self.update(prior, status='done')
         except Exception as exc:
             cancelled = chain.stop.is_set()
             self.update(job, status='stopped' if cancelled else 'failed',
@@ -494,6 +591,10 @@ class Engine:
 
     def _turn(self, chain, ctx, job, permissions, facing_user):
         flow, task, node, run, peers = ctx
+        with self.lock:
+            self._checkpoint(chain, job, '待发送')
+        if chain.chat_only:
+            node = dict(node, perm='只读')
         sid = run['sid']
         cwd = workspace(self.directory, node)
         writable = node['perm'] == '允许写入'
@@ -503,7 +604,7 @@ class Engine:
             if row and run['tool'] == 'Codex':
                 previous_turn = next((j['turn'] for j in reversed(self.jobs.values())
                                       if j['sid'] == sid and j.get('provider') == row[1] and j.get('turn')), None)
-        if row and row[2:] != (str(cwd), node['perm']):
+        if row and row[2:] != (str(cwd), ctx[2]['perm']):
             raise ValueError('工作目录或权限已变，请先用「新会话接手」创建干净会话')
         filtered = [m for m in peers if m['id'] in permissions]
         docs = materials(cwd, node['docs'])
@@ -512,12 +613,14 @@ class Engine:
                       on_codex_path=self._verified_codex)
         prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
                               job['text'], bool(permissions), docs, facing_user=facing_user)
+        if chain.chat_only:
+            prompt = '工作流已暂停。本轮仅限只读讨论，不派工、不执行任务，也不视为对待定事项的批准。\n' + prompt
 
         def track(provider_id, turn_id, model=None, effort=None):
             with self.lock:
                 with self.db:
                     self.db.execute('INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)',
-                                    (sid, provider_id, str(cwd), node['perm']))
+                                    (sid, provider_id, str(cwd), ctx[2]['perm']))
                 if row and run['tool'] == 'Codex' and provider_id != row[1]:
                     job['forkedFrom'] = row[1]
                 self.update(job, provider=provider_id, turn=turn_id, model=model, effort=effort)
@@ -530,6 +633,9 @@ class Engine:
                 last = time.monotonic()
                 self.update(job, answer=split_reply(text)[0])
 
+        # Loading reference files can take long enough for a pause or stop to arrive.
+        with self.lock:
+            self._checkpoint(chain, job, '待发送')
         return self.runner(config, run['tool'], cwd, writable,
                            row[1] if row else '', prompt, chain.stop, track, progress)
 
@@ -541,6 +647,7 @@ class Engine:
                 handoff.cancel()
             for chain in self.active.values():
                 chain.stop.set()
+            self.flow_changed.notify_all()
             pending = list(self.threads)
         for worker in pending:
             worker.join(timeout=8)

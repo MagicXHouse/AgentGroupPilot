@@ -193,3 +193,37 @@ class ExchangeTests(unittest.TestCase):
         with self.assertRaises(runtimes.WriterBusy):
             runtimes.codex(peer, '.', 'read-only', '', 'old', 'test', Mock(), Mock(), allow_fork=False)
         self.assertEqual(peer.call.call_count, 1)
+
+    def pause_after(self, number):
+        paused = threading.Event()
+
+        def watch(event):
+            self.events.append(event)
+            if event.get('handoff', {}).get('stage') == '等待工作流继续':
+                paused.set()
+
+        def ask(*args):
+            result = self.runner(*args)
+            if len(self.calls) == number:
+                self.e.handle(dict(cmd='pauseFlow', window='main', flow='f'))
+            return result
+
+        self.e.emit, self.e.runner = watch, ask
+        self.e.handle(self.req)
+        self.assertTrue(paused.wait(2))
+        self.assertEqual(len(self.calls), number)
+        self.unchanged()
+
+    def test_resume_dialogue_without_repeating_old_turn(self):
+        self.pause_after(1)
+        self.e.handle(dict(cmd='resumeFlow', window='main', flow='f'))
+        self.assertFalse(self.finish()['error'])
+        self.assertEqual([c[1] for c in self.calls], ['provider-1', '', 'provider-1'])
+        self.assertEqual(self.e.rev, 2)
+
+    def test_stop_after_last_confirmation_does_not_promote_new_session(self):
+        self.pause_after(3)
+        self.e.handle(dict(cmd='stopFlow', window='main', flow='f'))
+        self.assertTrue(self.finish()['cancelled'])
+        self.assertEqual(self.e.flow_modes, {'f': 'stopped'})
+        self.unchanged()

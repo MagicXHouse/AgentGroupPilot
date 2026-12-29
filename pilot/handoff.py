@@ -91,6 +91,7 @@ class Handoff:
 
     def cancel(self):
         self.stop.set()
+        self.engine.flow_changed.notify_all()
         self.publish('正在取消')
 
     def check(self):
@@ -110,6 +111,7 @@ class Handoff:
             try:
                 self.check()
                 if not error:
+                    self.checkpoint()
                     self.validate(engine.board)
                     self.commit(summary)
             except Exception as exc:
@@ -118,7 +120,11 @@ class Handoff:
             engine.threads.discard(threading.current_thread())
             engine.emit(dict(kind='handoffEnd', handoff=self.snapshot(), error=error,
                              cancelled=self.stop.is_set(), board=engine.board, rev=engine.rev))
+            engine.finish_flow_stop(self.flow)
             engine._save_codex_if_idle()
+
+    def checkpoint(self):
+        self.engine.wait_for_flow(self.flow, self.stop, lambda: self.publish('等待工作流继续'))
 
     def exchange(self):
         flow, task, node, old, _ = self.ctx
@@ -139,7 +145,7 @@ class Handoff:
         def ask(new, stage, action, message='', first=False):
             config = cfg.copy()
             with self.engine.lock:
-                self.check()
+                self.checkpoint()
                 self.publish(stage)
             session = self.new_id if new else self.old_id
             tool = self.tool if new else old['tool']

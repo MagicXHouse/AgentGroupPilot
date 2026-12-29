@@ -489,6 +489,63 @@ small,
 .workflow > svg:first-child {
   color: #b2b0ff;
 }
+.flow-controls {
+  padding: 9px 2px 0;
+  font-size: 12px;
+  flex: none;
+}
+.flow-controls .spread {
+  margin: 0 4px 7px;
+  color: #bbcae9;
+}
+.flow-controls .spread span::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  margin: 0 6px 2px 0;
+}
+.flow-controls.paused .spread {
+  color: #ffcb77;
+}
+.flow-controls small {
+  color: #a6b5d0;
+  font-size: 11px;
+}
+.flow-controls > small {
+  display: block;
+  margin: 7px 4px 0;
+}
+.flow-controls .row {
+  gap: 6px;
+}
+.flow-controls button {
+  flex: 1;
+  height: 32px;
+  font-size: 13px;
+  background: #ffffff0b;
+  border: 1px solid #ffffff22;
+  gap: 5px;
+}
+.flow-controls button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+.flow-controls [data-act='pauseFlow'] svg {
+  stroke-width: 3;
+}
+.flow-controls [data-act='stopFlow']:enabled {
+  color: #ffb5b8;
+}
+.flow-controls [data-act='resumeFlow'] {
+  color: white;
+  background: var(--action);
+}
+.flow-controls [data-act='resumeFlow']:hover {
+  background: #726df0;
+}
 .railgroup {
   margin-top: 25px;
 }
