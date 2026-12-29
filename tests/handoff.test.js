@@ -1,0 +1,93 @@
+'use strict'
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
+const { join } = require('node:path')
+const vm = require('node:vm')
+
+const read = (name) => readFileSync(join(__dirname, '..', 'web', name), 'utf8')
+const h = {
+  id: 'candidate', left: 'a', right: 'b', existing: true, sid: 'old', name: '评委', number: 1,
+  oldTool: 'Codex', tool: 'DeepSeek', flow: 'team', task: 'first', node: 'n', stage: '原会话答疑',
+  limit: 3, messages: [{ new: false, text: '进展' }, { new: true, text: '问题 <img>' }],
+}
+const rect = [0.1, 0.1, 0.9, 0.9]
+function fixture(wid = 'main') {
+  const posts = []
+  const stub = { addEventListener() {}, querySelector() { return null } }
+  const root = { ...stub }, overlay = { ...stub }, notice = {}, log = {}
+  const bridge = { ...stub, postMessage: (p) => posts.push(structuredClone(p)) }
+  const page = vm.createContext({
+    URLSearchParams, structuredClone, crypto: require('node:crypto').webcrypto,
+    location: { search: '?window=' + wid }, window: { ...stub, chrome: { webview: bridge } },
+    document: { ...stub, querySelector: (s) => ({ '#root': root, '#overlay': overlay, '#notice': notice, '.exchange-log': log }[s] || null) },
+    setTimeout() {}, clearTimeout() {}, h, rect,
+  })
+  const run = (source) => vm.runInContext(source, page)
+  for (const [, src] of read('desktop.html').matchAll(/<script src="([^"]+)"/g))
+    vm.runInContext(read(src), page, { filename: src })
+  run(`handoffs = []
+    store = newBoard()
+    const member = { id: 'n', name: '评委', share: true, lead: true, runs: { '*': [
+      { num: 1, tool: 'Codex', sid: 'old', rounds: 2 },
+    ] } }
+    flow().members = [member]
+    store.windows.a = binding(member)
+    revision = 7
+    hw = { screens: [{ w: 1920, h: 1080 }], slots: [{ id: 'a', screen: 0, r: rect }] }
+    records = [{ sid: 'old', task: 'first', chain: 'x', source: '你', status: 'done', answer: 'prior', provider: 'p' }]
+  `)
+  return { run, posts, overlay, root }
+}
+
+test('an automatic handoff asks the engine first, while manual mode still offers an editable summary', () => {
+  const { run, posts, overlay } = fixture()
+  run("transfer('n')")
+  assert.match(overlay.innerHTML, /开始对话交接/)
+  assert.match(overlay.innerHTML, /手动接手/)
+  run("sheet({ tool: 'DeepSeek', note: 'review' })")
+  assert.equal(posts.at(-1).cmd, 'handoff')
+  assert.equal(posts.at(-1).original, 'a')
+  assert.equal(run('current(member).sid'), 'old')
+  run("transfer('n', true)")
+  assert.match(overlay.innerHTML, /交接摘要 · 可修改/)
+  assert.match(overlay.innerHTML, /prior/)
+})
+
+test('the two panes identify their roles, escape messages and can cancel from either side', () => {
+  for (const [wid, role] of [['a', '移交方'], ['b', '接手方']]) {
+    const { run, root, posts } = fixture(wid)
+    run('handoffEvent(h); render()')
+    assert.match(root.innerHTML, new RegExp('评委 · ' + role))
+    assert.match(root.innerHTML, /交接中/)
+    assert.match(root.innerHTML, /原会话答疑/)
+    assert.match(root.innerHTML, /问题 &lt;img&gt;/)
+    assert.doesNotMatch(root.innerHTML, /id="say"/)
+    run("action({dataset:{act:'cancelHandoff',k:h.id}})")
+    assert.equal(posts.at(-1).cmd, 'cancelHandoff')
+    assert.equal(posts.at(-1).id, h.id)
+  }
+})
+
+test('only the main pane pairs, restores and closes windows, including cancellation', () => {
+  for (const success of [true, false]) {
+    const { run, posts } = fixture()
+    run('handoffEvent(h); handoffEvent(h)')
+    assert.equal(posts.filter((x) => x.op === 'place').length, 1)
+    assert.deepEqual(posts.at(-1).slots.map((x) => x.id), ['a', 'b'])
+    assert.equal(run("status(member)[0]"), '交接中')
+    if (success) {
+      run(`const target = copy(store)
+        target.flows[0].members[0].runs['*'].push({ sid: 'candidate', num: 2, tool: 'DeepSeek' })
+        target.windows.b = { ...target.windows.a, sid: 'candidate' }
+        finishHandoff({ handoff: h, board: target, rev: 8, error: '' })`)
+      assert.equal(run("resolve('a').old"), true)
+      assert.equal(run("resolve('b').old"), false)
+    } else run("finishHandoff({ handoff: h, cancelled: true, error: 'cancelled' })")
+    assert.equal(run("current(person('n')).sid"), success ? 'candidate' : 'old')
+    assert.deepEqual(posts.at(-2).slots[0].r, rect)
+    assert.equal(posts.at(-2).id, success ? 'b' : 'a')
+    assert.equal(posts.at(-1).id, success ? 'a' : 'b')
+    assert.equal(posts.at(-1).op, 'close')
+  }
+})

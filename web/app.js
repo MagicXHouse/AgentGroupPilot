@@ -269,6 +269,7 @@ function save() {
 const screenName = (i) => (i === 0 ? '主屏' : '显示器 ' + (i + 1))
 function status(n, f = flow(), t = f.task) {
   const r = current(n, t)
+  if (handoffFor(r.sid)) return ['交接中', 'run']
   const active = lastJob(r)
   if (busy(active)) return active.task === t ? jobStates[active.status] : ['其他任务', 'run']
   const jobs = sessionJobs(r, t)
@@ -411,7 +412,9 @@ function inspector(n) {
  ${kv('上下文', n.share ? '跨任务共用' : '每个任务独立')}${kv('对话轮数', r.rounds + ' 轮')}
  <div class="kv"><span>模型</span><strong>${modelReadout(r)}</strong></div>
  <div class="kv"><span>窗口模式</span>${pos ? btn('pin', icon(w.follow ? 'follow' : 'pin', 13) + (w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'textlink compact', pos.id) : '<strong>默认固定</strong>'}</div>
- ${btn('handoff', icon('swap', 16) + '新会话接手', 'wide button', n.id)}</div>
+ ${handoffFor(r.sid)
+    ? btn('handoff', '查看交接', 'wide button', n.id) + btn('cancelHandoff', '取消交接', 'wide button stop', handoffFor(r.sid).id)
+    : btn('handoff', icon('swap', 16) + '新会话接手', 'wide button', n.id)}</div>
  <div><div class="sectiontitle"><strong>${j ? '最新进展' : r.note ? '交接摘要' : '当前任务目标'}</strong>${btn('edittask', '编辑任务', 'textlink')}</div><div class="bodycopy fine remark">${esc(updates)}</div></div>
  <div class="rule"></div>
  <div><div class="sectiontitle"><strong>允许主动联系</strong><span class="mut">${n.lead ? '全部成员' : people.length + ' 位成员'}</span></div>
@@ -653,7 +656,9 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
   const members = membersOf(f, t)
   const canForward = !old && members.some((m) => allows(n, m))
   const head = `<div class="box"><strong>${esc(t.name)}</strong><div class="fine remark">${esc(t.goal)}</div>
- ${r.note ? '<div class="rule"></div><strong>交接摘要</strong><div class="fine remark">' + esc(r.note) + '</div>' : ''}
+ ${r.verified
+    ? `<details class="handoff-summary" ${turns.length ? '' : 'open'}><summary>交接摘要 · 双方已确认</summary><div class="prose">${formatted(r.note)}</div></details>`
+    : r.note ? '<div class="rule"></div><strong>交接摘要</strong><div class="fine remark">' + esc(r.note) + '</div>' : ''}
  ${n.share ? '<small>共用上下文，当前只显示本任务的消息。</small>' : ''}</div>`
   if (!turns.length)
     return (
@@ -785,6 +790,8 @@ function chat() {
 }
 function render() {
   if (!store) return
+  const exchange = handoffWindow(id)
+  if (exchange) return renderHandoff(exchange)
   if (home) {
     if (!store.flows.length) {
       root.innerHTML = `<div class="welcome">${mark}<h2>新建一个工作流</h2>
@@ -807,6 +814,8 @@ function createBinding(k, n, f, t, r = current(n, t)) {
 }
 function launch(n, f, t, force = false, focus = false) {
   if (!n || n.teamId !== taskOf(f, t)?.teamId) return
+  const handoff = handoffFor(current(n, t).sid)
+  if (handoff) return showHandoff(handoff)
   let old = force ? null : focus ? matching(n, f)[0] : openFor(n, f, t)
   if (old) {
     post('focus', { id: old.id })
@@ -1115,24 +1124,31 @@ function archive(target, k) {
       opt('handoff', '新会话接手', '保留原节点、工作资料与通信权限', n.id, false, 'swap'),
   )
 }
-function transfer(k) {
+function transfer(k, manual = false) {
   const c = getContext(k)
   if (!c) return
   const { n, f, t } = c,
     r = current(n, t.id),
     sid = r.sid
-  if (busy(lastJob(r))) return msg('请先停止本次协作再交接')
+  const active = handoffFor(sid)
+  if (active) return showHandoff(active)
+  if (records.some((j) => j.flow === f.key && busy(j) && (j.task === t.id ||
+      (n.share && taskOf(f, j.task)?.teamId === t.teamId))))
+    return msg('相关任务仍在协作，请等它完成再交接')
+  if (!manual && handoffs) return offerHandoff(c)
   const messages = conversation(r, t.id)
   const last = (showTeam ? messages.all : messages.turns)
     .filter(({ reply }) => reply.status === 'done' && !isDispatch(reply))
     .at(-1)
-  const value = [t.name + ' · ' + t.goal, r.note, last && readable(last.request), last?.reply.answer]
+  const chosen = manual && $('[name=tool]', overlay)?.value
+  const extra = manual && $('[name=note]', overlay)?.value.trim()
+  const value = [t.name + ' · ' + t.goal, r.note, last && readable(last.request), last?.reply.answer, extra]
     .filter(Boolean)
     .join('\n')
     .slice(-12000)
   form(
     '新会话接手 · ' + n.name,
-    `<div class="rowswitch"><div class="box"><span class="fine">会话 ${num(r.num)} · 当前</span><h3>${esc(r.tool)}　${r.rounds} 轮</h3></div>${icon('arrow', 20)}<div class="shade">${select('会话 ' + num(r.num + 1) + ' · 接手工具', 'tool', r.tool, ['Codex', 'DeepSeek'])}</div></div>
+    `<div class="rowswitch"><div class="box"><span class="fine">会话 ${num(r.num)} · 当前</span><h3>${esc(r.tool)}　${r.rounds} 轮</h3></div>${icon('arrow', 20)}<div class="shade">${select('会话 ' + num(r.num + 1) + ' · 接手工具', 'tool', chosen || r.tool, ['Codex', 'DeepSeek'])}</div></div>
  <div class="row fine">${icon('graph', 17)} 保留节点、职责、目录权限、必读资料及原有连线</div>
  ${field('交接摘要 · 可修改', 'note', value, 5)}
  <div class="fine remark">${n.share ? '这是跨任务共用会话，接手会影响该成员的所有任务。' : '只交接「' + esc(t.name) + '」的会话。'}新会话只带入任务目标、配置和摘要，不自动重派旧任务。</div>
@@ -1162,25 +1178,7 @@ function transfer(k) {
       store.windows[key].follow = !!oldWin?.follow
       store.windows[prior].compare = pair
       store.windows[key].compare = pair
-      let [l, u, right, b] = whole,
-        mid = (l + right) / 2
-      const screenArea = hw.screens[screen]
-      let regions = [
-        [l, u, mid, b],
-        [mid, u, right, b],
-      ]
-      if ((right - l) * screenArea.w < 840) {
-        if ((b - u) * screenArea.h >= 880)
-          regions = [
-            [l, u, right, (u + b) / 2],
-            [l, (u + b) / 2, right, b],
-          ]
-        else
-          regions = [
-            [0.01, 0.08, 0.5, 0.94],
-            [0.5, 0.08, 0.99, 0.94],
-          ]
-      }
+      const regions = handoffRegions(whole, hw.screens[screen])
       dismissModal()
       save()
       post('place', {
@@ -1564,6 +1562,8 @@ function action(el) {
     n = f && person(k),
     ctx = home ? null : resolve(id)
   const [l, m] = k.split(':')
+  if (handoffs?.length && ['tile', 'layout', 'applyLayout', 'restore', 'saveLive', 'savePlan'].includes(a))
+    return msg('正在对话交接，完成后可调整布局')
   switch (a) {
     case 'expandRole':
       toggleRoleEditor()
@@ -1955,6 +1955,12 @@ function action(el) {
     case 'handoff':
       transfer(k)
       break
+    case 'manualHandoff':
+      transfer(k, true)
+      break
+    case 'cancelHandoff':
+      command('cancelHandoff', { id: k })
+      break
     case 'latest':
       switchWindow(id, ctx.f, ctx.n, ctx.t, current(ctx.n, ctx.t.id))
       break
@@ -1994,6 +2000,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('keydown', (e) => {
   if (
     !home &&
+    !handoffWindow(id) &&
     e.ctrlKey &&
     e.key.toLowerCase() === 'f' &&
     !e.isComposing &&
@@ -2123,11 +2130,18 @@ function sync(event) {
       runtimeHealth = packet
       showRuntimeHealth()
       return
+    case 'handoff':
+      handoffEvent(packet.handoff)
+      break
+    case 'handoffEnd':
+      finishHandoff(packet)
+      break
     case 'account':
       account = packet.account
       showAccount()
       return
     case 'hello':
+      handoffs = packet.handoffs || null
       canBookmark = !!packet.bookmarks
       // A window opened before the desktop service restarts still uses the old limit.
       turnBudget = packet.turnBudget ?? 12
@@ -2253,7 +2267,7 @@ function sync(event) {
       msg(packet.message)
       return
   }
-  if (home) post('activity', { busy: records.some(busy) })
+  if (home) post('activity', { busy: records.some(busy) || !!handoffs?.length })
   if (store && !drag && !composing) {
     countRounds()
     render()

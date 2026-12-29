@@ -10,6 +10,7 @@ import uuid
 
 from . import account, codex_path, runtimes
 from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
+from .handoff import Handoff
 
 ACTIVE = ('running', 'waiting', 'stopping')
 BUDGET = 100
@@ -35,6 +36,7 @@ class Engine:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.active, self.busy, self.threads = {}, {}, set()
+        self.handoffs = {}
         self.account_info = {}
         self.account_stop = threading.Event()
         self.account_reader = None
@@ -86,8 +88,20 @@ class Engine:
         with self.lock:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev, turnBudget=BUDGET,
+                               handoffs=[h.snapshot() for h in self.handoffs.values()],
                                jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
                                bookmarks=True, runtimeCheck=True))
+            elif cmd == 'handoff':
+                handoff = Handoff(self, request)
+                worker = threading.Thread(target=handoff.run, daemon=True)
+                self.handoffs[handoff.id] = handoff
+                self.threads.add(worker)
+                handoff.publish('准备交接')
+                worker.start()
+            elif cmd == 'cancelHandoff':
+                handoff = self.handoffs.get(request['id'])
+                if handoff:
+                    handoff.cancel()
             elif cmd == 'checkRuntime' and source == 'main' and self.board:
                 self._check_runtime()
             elif cmd == 'handled':
@@ -173,7 +187,7 @@ class Engine:
     def _save_codex_if_idle(self):
         # An active chain owns its settings snapshot. Merge only the path into
         # the latest board once all chains finish, without closing open editors.
-        if self.active or not self.pending_codex:
+        if self.active or self.handoffs or not self.pending_codex:
             return
         saved, binary = self.pending_codex
         self.pending_codex = None
@@ -240,6 +254,8 @@ class Engine:
     def _delete_flow(self, key, rev):
         if rev != self.rev or self.board['work'] != key:
             raise ValueError('当前工作流有变化，请核对后再删除')
+        if any(h.flow == key for h in self.handoffs.values()):
+            raise ValueError('此工作流正在交接，请完成或取消交接后再删除。')
         if any(chain.flow == key for chain in self.active.values()):
             raise ValueError('此工作流还有成员正在工作，请先停止协作或等它完成')
         board = deepcopy(self.board)
@@ -289,7 +305,18 @@ class Engine:
         if self.board and not {f['key'] for f in self.board['flows']}.issubset(
                 f['key'] for f in board['flows']):
             raise ValueError('请使用「删除当前工作流」并确认删除')
+        for handoff in self.handoffs.values():
+            handoff.validate(board)
         for chain in self.active.values():
+            # A manual switch can race a sender which hasn't reserved its recipients yet.
+            team = next(f for f in self.board['flows'] if f['key'] == chain.flow)
+            task = next(t for t in team['tasks'] if t['id'] == chain.task)
+            for member in team['members']:
+                if member.get('teamId') != task.get('teamId'):
+                    continue
+                sid = member['runs']['*' if member['share'] else chain.task][-1]['sid']
+                if context(board, chain.flow, chain.task, member['id'])[3]['sid'] != sid:
+                    raise ValueError('相关任务仍在协作，请等它完成再交接。')
             # Window positions, task selection and unrelated tasks remain editable.
             for sid, owner in self.busy.items():
                 if owner != chain.id:
@@ -326,6 +353,8 @@ class Engine:
                     auto=original.get('auto', req.get('auto', False)))
 
     def start(self, req, source):
+        if any(h.covers(req['flow'], req['task']) for h in self.handoffs.values()):
+            raise ValueError('此任务有成员正在交接，请等交接结束再发送。')
         chain = Chain(self.board, req['flow'], req['task'], bool(req['auto']))
         ctx = chain.get(req['node'])
         sid = ctx[3]['sid']
@@ -508,6 +537,8 @@ class Engine:
         with self.lock:
             self.check_stop.set()
             self.account_stop.set()
+            for handoff in self.handoffs.values():
+                handoff.cancel()
             for chain in self.active.values():
                 chain.stop.set()
             pending = list(self.threads)

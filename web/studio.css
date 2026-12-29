@@ -976,6 +976,76 @@ small,
 .chatbar h2 {
   font-size: 18px;
 }
+.handoff-intro {
+  display: grid;
+  gap: 7px;
+}
+.handoff-summary summary {
+  color: var(--action);
+  font-weight: 600;
+  cursor: pointer;
+  margin: 8px 0;
+}
+.exchange .chatbar .mut {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.exchange-progress,
+.exchange footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 20px;
+  font-size: 13px;
+  border-top: 1px solid var(--border);
+}
+.exchange-progress {
+  background: #f2f1ff;
+  color: #4641a1;
+}
+.exchange-log {
+  flex: 1;
+  overflow: auto;
+  padding: 19px clamp(14px, 4vw, 40px);
+}
+.exchange-log article {
+  margin: 0 auto 16px;
+  max-width: 760px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.exchange-log .own {
+  background: #f7f7ff;
+  border-color: #dcdafa;
+}
+.exchange-log article > strong {
+  display: block;
+  color: var(--action);
+  font-size: 13px;
+  margin-bottom: 9px;
+}
+.exchange-wait {
+  margin: 16px auto;
+  max-width: 760px;
+  color: var(--mut);
+  font-size: 13px;
+}
+.exchange-wait i {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  margin-right: 8px;
+  vertical-align: -2px;
+  border: 2px solid #dcdafa;
+  border-top-color: var(--action);
+  border-radius: 50%;
+  animation: exchange-spin 1s linear infinite;
+}
+@keyframes exchange-spin {
+  to { transform: rotate(360deg); }
+}
 .chatbar .mut {
   margin-top: 1px;
 }

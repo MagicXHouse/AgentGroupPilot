@@ -75,6 +75,9 @@ class HealthTests(unittest.TestCase):
         peer, = self.peers
         self.assertEqual([method for method, _ in peer.calls], ['initialize', 'initialized', 'command/exec'])
         self.assertEqual(peer.calls[-1][1]['sandboxPolicy'], dict(type='workspaceWrite', networkAccess=False))
+        script = peer.calls[-1][1]['command'][-1]
+        self.assertIn('Get-ChildItem', script)
+        self.assertNotIn('::', script)
         self.assertTrue(peer.closed)
 
     def test_recover_before_prompt_with_same_restrictions(self):

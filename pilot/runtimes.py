@@ -123,9 +123,10 @@ def initialize_codex(peer, experimental=False):
 def probe_sandbox(peer, cwd, writable):
     """Exercise process creation and directory access, without creating a turn or writing files."""
     shell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    # Read-only MXC sessions may restrict .NET method calls. Use built-in cmdlets.
     script = ("$ErrorActionPreference = 'Stop'; "
-              "[void][IO.Directory]::EnumerateFileSystemEntries((Get-Location).ProviderPath)"
-              ".GetEnumerator().MoveNext(); [Console]::Write('AGP_PROBE_OK')")
+              "Get-ChildItem -LiteralPath . -Force | Select-Object -First 1 | Out-Null; "
+              "Write-Output 'AGP_PROBE_OK'")
     policy = dict(type='workspaceWrite' if writable else 'readOnly', networkAccess=False)
     result = peer.call('command/exec', dict(
         command=[str(shell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
@@ -221,7 +222,7 @@ def fork_idle_thread(peer, options, previous_turn):
 
 
 def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on_limits=None,
-          previous_turn=None):
+          previous_turn=None, allow_fork=True):
     options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
     if model:
         options['model'] = model
@@ -236,6 +237,8 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
     except RuntimeError as exc:
         if not session or f'thread {session} already has an active writer' not in str(exc):
             raise
+        if not allow_fork:
+            raise WriterBusy('交接会话正被其他客户端占用，请稍后重试或手动接手。') from exc
         result = fork_idle_thread(peer, options, previous_turn)
         forked = True
     expected = 'workspaceWrite' if mode == 'workspace-write' else 'readOnly'
@@ -354,7 +357,8 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
             if binary != saved and config.get('on_codex_path'):
                 config['on_codex_path'](saved, binary)
             answer = codex(*params, roots=config.get('references', ()), on_limits=config.get('on_limits'),
-                           previous_turn=config.get('previous_turn'))
+                           previous_turn=config.get('previous_turn'),
+                           allow_fork=config.get('allow_fork', True))
         else:
             answer = deepseek(*params)
         if not answer or not answer.strip():
