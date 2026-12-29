@@ -92,6 +92,15 @@ class ExchangeTests(unittest.TestCase):
             self.assertTrue(self.finish()['error'])
             self.unchanged()
 
+    def test_both_codex_sessions_use_the_task_model_during_exchange(self):
+        self.board['flows'][0]['tasks'][0]['codexByMember'] = {
+            'n': dict(codexModel='small', codexEffort='low')}
+        self.e.runner = Mock(wraps=self.runner)
+        self.e.handle(dict(self.req, tool='Codex'))
+        self.assertFalse(self.finish()['error'])
+        self.assertEqual([(call.args[0]['codexModel'], call.args[0]['codexEffort'])
+                          for call in self.e.runner.call_args_list], [('small', 'low')] * 3)
+
     def test_archived_provider_gives_manual_fallback_without_creating_new_session(self):
         self.steps = iter([RuntimeError('thread/resume · session test is archived')])
         self.e.handle(self.req)

@@ -5,6 +5,7 @@ import threading
 import uuid
 
 from .coordination import context, materials, workspace
+from .models import selection
 
 READY = '[[AGP_READY]]'
 CONFIRM = '[[AGP_CONFIRM]]'
@@ -149,6 +150,8 @@ class Handoff:
                 self.publish(stage)
             session = self.new_id if new else self.old_id
             tool = self.tool if new else old['tool']
+            if tool == 'Codex':
+                config.update(selection(self.settings, task, node))
             role = '接手方' if new else '移交方'
             data = dict(brief, 对方发言=message)
             if first:

@@ -78,6 +78,52 @@ test('a paused pane sends only explicit read-only chat even with an outdated che
   assert.equal(posts.at(-1).chatOnly, false)
 })
 
+test('a pinned pane chooses for its own task, including only Codex members when requested', () => {
+  const { run, posts, overlay } = fixture('a')
+  run(`canPickModel = true
+    account = {model:'large', effort:'high', models:[
+      {model:'large', efforts:['low', 'high']}, {model:'small', efforts:['low'], recommended:'low'},
+    ]}
+    const f = flow(), task = taskOf()
+    f.members.push({ ...member, id:'peer', runs:{'*': [{sid:'p',tool:'Codex'}]} },
+      { ...member, id:'deep', runs:{'*': [{sid:'d', tool:'DeepSeek'}]} })
+    f.tasks.push({id:'next',name:'Other'})
+    f.task = 'next'
+    render = () => {}
+    chooseModel(member.id)`)
+  assert.match(overlay.innerHTML, /本任务中其余 1 位 Codex 成员/)
+  assert.match(overlay.innerHTML, /第一次讨论/)
+  run("sheet({codexModel:'small',codexEffort:'low',allCodex:true})")
+  assert.equal(posts.at(-1).cmd, 'save')
+  assert.deepEqual(Object.keys(posts.at(-1).board.flows[0].tasks[0].codexByMember), ['n', 'peer'])
+  assert.equal(run('taskChoice(member,task).model'), 'small')
+  assert.equal(run('taskChoice(member,taskOf()).model'), 'large')
+  assert.equal(run('current(member).sid'), 'old')
+  run("chooseModel('n'); sheet({codexModel:'',codexEffort:'',allCodex:true})")
+  assert.equal(run('task.codexByMember'), undefined)
+  assert.equal(run('taskChoice(member,task).effort'), 'high')
+})
+
+test('the model picker respects metadata, effort compatibility, busy turns and archived windows', () => {
+  const { run, overlay } = fixture()
+  run(`canPickModel = true
+    account = {model:'small', effort:'low', models:[{model:'small', efforts:['low']}, {model:'<tag>',efforts:[]}]}
+    member.codexEffort = 'low'
+    records[0].model = 'previous'
+    records[0].flow = 'team'
+    records[0].status = 'paused'
+    chooseModel('n')`)
+  assert.equal(overlay.innerHTML, undefined)
+  assert.doesNotMatch(run('modelReadout(member,taskOf(),current(member),true)'), /chooseModel/)
+  assert.doesNotMatch(run("modelReadout(member,taskOf(),{tool:'DeepSeek'})"), /chooseModel/)
+  run("records[0].status = 'done'; chooseModel('n')")
+  assert.match(overlay.innerHTML, /&lt;tag&gt;/)
+  assert.doesNotMatch(overlay.innerHTML, /<tag>|value="high"/)
+  assert.match(run('modelReadout(member,taskOf(),current(member))'), /下轮 small · low/)
+  run("sheet({codexModel:'small',codexEffort:'high'})")
+  assert.equal(run('taskOf().codexByMember'), undefined)
+})
+
 test('an automatic handoff asks the engine first, while manual mode still offers an editable summary', () => {
   const { run, posts, overlay } = fixture()
   run("transfer('n')")

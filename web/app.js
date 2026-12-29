@@ -168,13 +168,14 @@ function runtimes() {
  ${runtimeHealth ? `<div class="box" id="runtime-health" role="status">${runtimePanel(runtimeHealth)}</div>` : ''}
  ${field('Codex 程序', 'codex', s.codex, 0, '留空自动查找，或填写 codex.exe 的完整路径')}
  <small>路径失效时自动查找新版 Codex。通过验证后，等团队空闲时保存。</small>
- ${field('Codex 模型（留空沿用本机设置）', 'codexModel', s.codexModel)}
+ ${canPickModel ? modelFields('本机', s) : field('Codex 模型（留空沿用本机设置）', 'codexModel', s.codexModel)}
  ${field('DeepSeek Harness 程序', 'dsh', s.dsh, 0, 'dsh.cmd 或 dsh.exe 的完整路径')}
  ${field('DeepSeek 模型', 'model', s.model)}
  <small>发送消息会使用对应账号的额度。允许协作时，同事会收到派工内容，回复会回到发起方。每次协作全队共享 ${turnBudget} 轮，包含派工、回复和汇总，单批最多 6 位成员。</small>`,
     '保存',
     (v) => {
-      store.settings = v
+      if (canPickModel && !validChoice(localCodex(), v)) return
+      store.settings = { ...s, ...v }
       dismissModal()
       save()
       command('refreshAccount')
@@ -290,7 +291,8 @@ const statusTag = (...a) => {
 const winName = (k) => (k === 'main' ? '协作画布' : resolve(k)?.n?.name || '会话')
 const narrowTitle = (s, cls = '') => `<span class="ellipsis ${cls}" title="${esc(s)}">${esc(s)}</span>`
 function modelName({ model, effort }) {
-  const name = model.replace(/^gpt-([\d.]+)-astra$/i, 'GPT-$1 Astra').replace(/^gpt-/i, 'GPT-')
+  const name = model.replace(/^gpt-([\d.]+)-([a-z])([a-z]*)$/i,
+    (_, version, first, rest) => 'GPT-' + version + ' ' + first.toUpperCase() + rest).replace(/^gpt-/i, 'GPT-')
   return effort ? name + ' · ' + effort : name
 }
 function sessionModel(r) {
@@ -308,10 +310,6 @@ function sessionModel(r) {
   if (r.tool === 'DeepSeek') return '预设 ' + (settings.model || 'deepseek-v4-flash')
   if (settings.codexModel) return '预设 ' + modelName({ model: settings.codexModel })
   return account.model ? '默认 ' + modelName(account) : '跟随本机设置'
-}
-function modelReadout(r) {
-  const label = sessionModel(r)
-  return `<span id="session-model" title="${esc(label)}">${esc(label)}</span>`
 }
 function quotaPeriod(minutes) {
   if (minutes === 10080) return '周额度'
@@ -346,9 +344,10 @@ function showAccount() {
   if (quota) quota.innerHTML = quotaHtml()
   const model = $('#session-model')
   if (model) {
-    const r = home ? current(selected()) : resolve(id)?.r
-    if (r) model.textContent = model.title = sessionModel(r)
+    const c = home && selected() ? getContext(selected().id) : resolve(id)
+    if (c) model.textContent = model.title = readoutText(c.n, c.t, c.r, c.old)
   }
+  refreshModelFields()
 }
 const flowMode = (f) => flowModes?.[f.key] || 'running'
 const flowPaused = (f) => flowMode(f) === 'paused'
@@ -444,7 +443,7 @@ function inspector(n) {
  ${btn('launch', icon(pos ? 'windows' : 'pop', 16) + (pos ? '定位独立窗口 · 屏 ' + (pos.screen + 1) : '打开独立窗口'), 'primary wide', n.id)}
  <div class="box"><div class="sectiontitle"><strong>当前会话</strong>${btn('history', '会话 ' + num(r.num) + icon('down', 13), 'textlink', n.id)}</div>
  ${kv('上下文', n.share ? '跨任务共用' : '每个任务独立')}${kv('对话轮数', r.rounds + ' 轮')}
- <div class="kv"><span>模型</span><strong>${modelReadout(r)}</strong></div>
+ <div class="kv"><span>模型</span><strong>${modelReadout(n, taskOf(f), r)}</strong></div>
  <div class="kv"><span>窗口模式</span>${pos ? btn('pin', icon(w.follow ? 'follow' : 'pin', 13) + (w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'textlink compact', pos.id) : '<strong>默认固定</strong>'}</div>
  ${handoffFor(r.sid)
     ? btn('handoff', '查看交接', 'wide button', n.id) + btn('cancelHandoff', '取消交接', 'wide button stop', handoffFor(r.sid).id)
@@ -801,7 +800,7 @@ function chat() {
       (old ? '只读' : w.follow ? '跟随画布' : '固定'),
   })
   root.innerHTML = `<section class="chat">
- <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="${waiting ? '' : 'optional'}">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(r)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
+ <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="${waiting ? '' : 'optional'}">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(n, t, r, old)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
  <div class="tools">${btn('pin', icon(old ? 'lock' : w.follow ? 'follow' : 'pin', 15) + (old ? '已归档' : w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'minor', id)}
  <span class="divider"></span>${btn('move', icon('screen', 16) + '屏 ' + ((location?.screen ?? 0) + 1), 'ghost pos', id, '移至其他显示器')}${ib('back', 'graph', '定位主画布') + ib('context', 'settings', '节点资料与会话设置', n.id)}</div></header>
  <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${rounds} 轮</span><div class="grow"></div>
@@ -1298,6 +1297,9 @@ function configure(n = null) {
     n ? '节点配置 · ' + n.name : '新建 AI 成员',
     `<div class="two">${field('成员名称', 'name', n?.name || '', 0, '例如 性能评委')}${select(n ? '新任务默认工具' : '运行工具', 'tool', n?.tool || tool, ['Codex', 'DeepSeek'])}</div>
  ${n ? `<div class="row fine">当前会话使用 ${tool}${btn('handoff', '换工具并交接', 'textlink', n.id)}</div>` : ''}
+ ${canPickModel ? modelFields('运行设置', n) : ''}
+ ${canPickModel && n && tool === 'Codex' && taskOf(f).codexByMember?.[n.id]
+    ? '<small>本任务有单独的模型设置。可点成员详情中的模型名修改，或改回「跟随成员」。</small>' : ''}
  <div class="two">${select('身份', 'role', lead ? '工头' : '打工仔', ['工头', '打工仔'])}${select('会话范围', 'scope', (n?.share ?? lead) ? '跨任务共用' : '每个任务独立', ['跨任务共用', '每个任务独立'])}</div>
  <div class="field job-field">
    <div class="spread"><label for="role-text">工作定位</label>${btn('expandRole', icon('fit', 14) + '展开编辑', 'textlink compact')}</div>
@@ -1325,12 +1327,14 @@ function configure(n = null) {
     n ? '保存配置' : '创建成员',
     (v) => {
       if (!v.name || !v.job) return msg('请填写名称和工作定位')
+      if (canPickModel && v.tool === 'Codex' && !validChoice(nodeDefaults(), v)) return
       const team = flow(f.key)
       const peers = membersOf(team)
       if (peers.some((x) => x.id !== n?.id && x.name === v.name)) return msg('已存在同名成员')
       const rec = {
         name: v.name,
         tool: v.tool,
+        ...(canPickModel ? { codexModel: v.codexModel, codexEffort: v.codexEffort } : {}),
         lead: v.role === '工头',
         share: v.scope === '跨任务共用',
         job: v.job,
@@ -1364,6 +1368,11 @@ function configure(n = null) {
     },
   )
   $('.modal', overlay).classList.add('node-config')
+  if (canPickModel) {
+    const toolSelect = $('[name=tool]', overlay)
+    toolSelect.onchange = () => { $('#model-fields', overlay).hidden = toolSelect.value !== 'Codex' }
+    toolSelect.onchange()
+  }
   const input = $('#docs')
   input.dataset.node = nodeId
   input.dataset.picker = uid()
@@ -1555,7 +1564,8 @@ function showRecord(k) {
   const j = records.find((j) => j.id === k)
   if (!j) return
   let model = j.targets ? '手动转发' : '未记录'
-  if (j.requestedModel) model = '指定 ' + modelName({ model: j.requestedModel })
+  if (j.requestedModel || j.requestedEffort)
+    model = '指定 ' + modelName({ model: j.requestedModel || '默认模型', effort: j.requestedEffort })
   if (j.model) model = modelName(j)
   const request = !home && !showTeam ? records.find((job) => job.chain === j.chain) : j
   const f = flow(j.flow),
@@ -1668,6 +1678,9 @@ function action(el) {
       break
     case 'runtime':
       runtimes()
+      break
+    case 'chooseModel':
+      chooseModel(k)
       break
     case 'checkRuntime':
       if (runtimeHealth?.pending) return
@@ -2046,6 +2059,7 @@ document.addEventListener('click', (e) => {
   action(el)
 })
 document.addEventListener('change', (e) => {
+  if (e.target.name === 'codexModel') refreshModelFields(true)
   if (e.target.id === 'auto') autoTalk[draftKey(resolve(id))] = e.target.checked
 })
 document.addEventListener('input', (e) => {
@@ -2195,6 +2209,7 @@ function sync(event) {
       showAccount()
       return
     case 'hello':
+      canPickModel = !!packet.modelPicker
       flowModes = packet.flowModes || null
       handoffs = packet.handoffs || null
       canBookmark = !!packet.bookmarks

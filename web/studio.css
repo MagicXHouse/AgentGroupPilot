@@ -1110,6 +1110,32 @@ small,
   color: #5053ba;
   font-weight: 550;
 }
+.kv strong:has(.model-switch) {
+  min-width: 0;
+}
+.model-switch {
+  max-width: 100%;
+  color: var(--action);
+  font-size: inherit;
+  gap: 4px;
+  vertical-align: bottom;
+}
+.model-switch:hover {
+  background: var(--pale);
+}
+#model-fields .spread {
+  margin-top: 4px;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#model-fields small {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 490px) {
+  #model-fields .two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .chatbar .row {
   gap: 6px;
 }

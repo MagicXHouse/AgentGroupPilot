@@ -71,6 +71,30 @@ class PilotTests(unittest.TestCase):
         self.assertTrue(all(j['status'] == 'done' for j in jobs))
         self.assertEqual(jobs[-1]['answer'], 'summary')
 
+    def test_task_model_isolated_on_shared_thread_and_through_delegation(self):
+        cfg = board()
+        cfg['settings'].update(codexModel='global', codexEffort='high')
+        flow = cfg['flows'][0]
+        lead, worker, _ = flow['members']
+        lead.update(codexModel='lead')
+        worker['runs']['a'][0]['tool'] = 'Codex'
+        worker.update(codexModel='review', codexEffort='medium')
+        flow['tasks'][0]['codexByMember'] = {'boss': dict(codexModel='light', codexEffort='low')}
+        self.engine.handle(dict(window='main', cmd='save', rev=self.engine.rev, board=cfg))
+        self.engine.runner = Mock(wraps=self.run_cli)
+        answers = iter([send('one'), 'r', 'summary', 'second task', 'back'])
+        self.reply = lambda _: next(answers)
+        for task in 'aba':
+            self.ask(task=task)
+            jobs = self.finish()
+        expected = [('light', 'low'), ('review', 'medium'), ('light', 'low'), ('lead', 'high'), ('light', 'low')]
+        self.assertEqual([(j['requestedModel'], j['requestedEffort']) for j in jobs], expected)
+        self.assertEqual([(c.args[0]['codexModel'], c.args[0]['codexEffort'])
+                          for c in self.engine.runner.call_args_list], expected)
+        self.assertEqual({j['provider'] for j in jobs if j['node'] == 'boss'}, {'session-boss'})
+        self.assertTrue(all(j['model'] == 'test-model' and j['effort'] == 'high' for j in jobs))
+        self.assertEqual(cfg['settings']['codexModel'], 'global')
+
     def test_template_team_isolated_while_original_is_working(self):
         started, release = threading.Event(), threading.Event()
 

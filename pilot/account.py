@@ -1,7 +1,7 @@
 """Small read-only Codex snapshot. Never start or resume a turn here."""
 import time
 
-from . import codex_path
+from . import codex_path, models
 from .runtimes import Peer, cli_environment, initialize_codex
 
 
@@ -59,6 +59,12 @@ def read(binary, directory, stop, providers):
             info.update(model=config.get('model'), effort=config.get('model_reasoning_effort'))
         except (KeyError, RuntimeError, OSError):
             pass
+        try:
+            info['models'] = models.catalog(peer)
+            default = next((m['model'] for m in info['models'] if m['default']), None)
+            info['model'] = info.get('model') or default
+        except (KeyError, TypeError, AttributeError, RuntimeError, OSError):
+            info['models'] = []
         # Older app versions didn't record model metadata. Never load messages.
         threads = {}
         deadline = time.monotonic() + 4

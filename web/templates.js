@@ -8,6 +8,8 @@ function snapshotTeam(members, withPaths) {
     id: ids.get(n.id),
     name: n.name,
     tool: n.tool,
+    ...(n.codexModel ? { codexModel: n.codexModel } : {}),
+    ...(n.codexEffort ? { codexEffort: n.codexEffort } : {}),
     lead: n.lead,
     share: n.share,
     job: n.job,

@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from . import codex_path, references
+from . import codex_path, models, references
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WINDOWS = os.name == 'nt'
@@ -21,6 +21,7 @@ def detect():
         'dsh': os.getenv('AGP_DSH') or shutil.which('dsh') or '',
         'model': 'deepseek-v4-flash',
         'codexModel': '',
+        'codexEffort': '',
     }
 
 
@@ -222,10 +223,12 @@ def fork_idle_thread(peer, options, previous_turn):
 
 
 def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on_limits=None,
-          previous_turn=None, allow_fork=True):
+          previous_turn=None, allow_fork=True, reasoning=''):
     options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
     if model:
         options['model'] = model
+    if reasoning:
+        options['config'] = dict(model_reasoning_effort=reasoning)
     if session:
         options['threadId'] = session
     elif roots:
@@ -250,9 +253,13 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
         raise RuntimeError('恢复的 Codex 会话不匹配')
     resolved = result.get('model') or result['thread'].get('model')
     effort = result.get('reasoningEffort') or result['thread'].get('reasoningEffort')
+    if reasoning and (effort != reasoning or (model and resolved != model)):
+        raise RuntimeError('Codex 返回的模型或推理强度与选择不一致，未发送。请核对配置。')
     track(thread, '', resolved, effort)
-    turn = peer.call('turn/start', {'threadId': thread, 'input': [
-        {'type': 'text', 'text': prompt}]})['turn']['id']
+    request = dict(threadId=thread, input=[dict(type='text', text=prompt)])
+    if reasoning:
+        request.update(model=resolved, effort=reasoning)
+    turn = peer.call('turn/start', request)['turn']['id']
     track(thread, turn, resolved, effort)
     answer = partial = ''
     for packet in peer.events():
@@ -352,13 +359,15 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
         peer = Peer(args, str(cwd), env, stop)
     completed = False
     try:
+        if is_codex:
+            model, reasoning = models.for_turn(peer, model, config.get('codexEffort'), bool(session))
         params = (peer, str(cwd), mode, model, session, prompt, track, progress)
         if is_codex:
             if binary != saved and config.get('on_codex_path'):
                 config['on_codex_path'](saved, binary)
             answer = codex(*params, roots=config.get('references', ()), on_limits=config.get('on_limits'),
                            previous_turn=config.get('previous_turn'),
-                           allow_fork=config.get('allow_fork', True))
+                           allow_fork=config.get('allow_fork', True), reasoning=reasoning)
         else:
             answer = deepseek(*params)
         if not answer or not answer.strip():

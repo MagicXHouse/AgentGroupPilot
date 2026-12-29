@@ -51,11 +51,11 @@ class CodexPathTests(unittest.TestCase):
 
     @patch('pilot.account.Peer')
     def test_account_uses_new_path_without_opening_a_turn(self, peer):
-        peer.return_value.call.side_effect = [None, None, RuntimeError(), {'config': {}}]
+        peer.return_value.call.side_effect = [None, None, RuntimeError(), {'config': {}}, {'data': []}]
         account.read(self.old, self.root, threading.Event(), [])
         self.assertEqual(peer.call_args.args[0][0], str(self.exe))
         self.assertEqual([c.args[0] for c in peer.return_value.call.call_args_list],
-                         ['initialize', 'initialized', 'account/rateLimits/read', 'config/read'])
+                         ['initialize', 'initialized', 'account/rateLimits/read', 'config/read', 'model/list'])
 
     def setup_engine(self):
         self.events = []

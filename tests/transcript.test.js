@@ -106,6 +106,15 @@ test('template snapshots preserve directed links, positions and opt-in paths wit
   assert.deepEqual([...members[1].to], [members[0].id])
 })
 
+test('templates keep the member model and effort without copying task choices', () => {
+  const defaults = { id:'lead', tool:'Codex', to:[], codexModel:'small', codexEffort:'low' }
+  const template = { members: page.snapshotTeam([defaults], false) }
+  const [member] = page.instantiateTeam(template, 'other')
+  assert.equal(member.codexModel, 'small')
+  assert.equal(member.codexEffort, 'low')
+  assert.notEqual(member.id, defaults.id)
+})
+
 test('template tasks isolate sessions, follow within the team and preserve pinned windows', () => {
   const original = { id: 'original', name: 'Original' }
   const f = {

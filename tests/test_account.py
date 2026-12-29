@@ -32,12 +32,19 @@ class AccountTests(unittest.TestCase):
                             rateLimitsByLimitId=dict(codex=dict(primary=dict(usedPercent=0))))
             if method == 'config/read':
                 return dict(config=dict(model='default', model_reasoning_effort='high', other='private'))
+            if method == 'model/list':
+                return dict(data=[dict(model='default', description='private', isDefault=True,
+                                       defaultReasoningEffort='low',
+                                       supportedReasoningEfforts=[dict(reasoningEffort='low')]),
+                                  dict(model='private', hidden=True)])
             if method == 'thread/read':
                 self.assertEqual(params, dict(threadId='old', includeTurns=False))
                 return dict(thread=dict(id='old', model='actual', reasoningEffort='low', preview='private'))
         peer.return_value.call.side_effect = respond
         info = account.read(str(Path(__file__).resolve()), Path.cwd(), threading.Event(), ['old'])
-        self.assertEqual(calls, ['initialize', 'initialized', 'account/rateLimits/read', 'config/read', 'thread/read'])
+        self.assertEqual(calls, ['initialize', 'initialized', 'account/rateLimits/read', 'config/read',
+                                 'model/list', 'thread/read'])
+        self.assertEqual(info['models'], [dict(model='default', efforts=['low'], default=True, recommended='low')])
         self.assertEqual(info['windows'][0]['remaining'], 100)
         self.assertEqual(info['model'], 'default')
         self.assertEqual(info['threads']['old'], dict(model='actual', effort='low'))
@@ -46,8 +53,10 @@ class AccountTests(unittest.TestCase):
 
     @patch('pilot.account.Peer')
     def test_no_quota_can_still_show_model(self, peer):
-        peer.return_value.call.side_effect = [None, None, RuntimeError('private'), {'config': {'model': 'local'}}]
+        peer.return_value.call.side_effect = [None, None, RuntimeError('private'), {'config': {'model': 'local'}},
+                                              RuntimeError('model/list unavailable')]
         info = account.read(str(Path(__file__).resolve()), Path.cwd(), threading.Event(), [])
         self.assertNotIn('private', info['error'])
         self.assertNotIn('checkedAt', info)
         self.assertEqual(info['model'], 'local')
+        self.assertEqual(info['models'], [])

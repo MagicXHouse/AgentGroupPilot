@@ -11,6 +11,7 @@ import uuid
 from . import account, codex_path, runtimes
 from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
 from .handoff import Handoff
+from .models import selection
 
 ACTIVE = ('running', 'waiting', 'paused', 'stopping')
 BUDGET = 100
@@ -91,7 +92,7 @@ class Engine:
         with self.lock:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev, turnBudget=BUDGET,
-                               flowModes=self.flow_modes.copy(),
+                               flowModes=self.flow_modes.copy(), modelPicker=True,
                                handoffs=[h.snapshot() for h in self.handoffs.values()],
                                jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
                                bookmarks=True, runtimeCheck=True))
@@ -494,9 +495,12 @@ class Engine:
             if retry:
                 job['retryOf'] = retry
             if not targets:
-                setting = 'codexModel' if run['tool'] == 'Codex' else 'model'
-                job['requestedModel'] = chain.board['settings'].get(setting) or (
-                    'deepseek-v4-flash' if run['tool'] == 'DeepSeek' else '')
+                settings = chain.board['settings']
+                if run['tool'] == 'Codex':
+                    choice = selection(settings, ctx[1], node)
+                    job.update(requestedModel=choice['codexModel'], requestedEffort=choice['codexEffort'])
+                else:
+                    job['requestedModel'] = settings.get('model') or 'deepseek-v4-flash'
             self.jobs[job['id']] = job
             self.update(job)
             return job
@@ -611,6 +615,8 @@ class Engine:
         config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d],
                       on_limits=self._limits_updated, previous_turn=previous_turn,
                       on_codex_path=self._verified_codex)
+        if run['tool'] == 'Codex':
+            config.update(codexModel=job['requestedModel'], codexEffort=job['requestedEffort'])
         prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
                               job['text'], bool(permissions), docs, facing_user=facing_user)
         if chain.chat_only:
