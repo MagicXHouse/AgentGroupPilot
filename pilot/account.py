@@ -1,7 +1,7 @@
 """Small read-only Codex snapshot. Never start or resume a turn here."""
-from pathlib import Path
 import time
 
+from . import codex_path
 from .runtimes import Peer, cli_environment, initialize_codex
 
 
@@ -36,7 +36,8 @@ def windows(snapshot, previous=()):
 
 def read(binary, directory, stop, providers):
     """Ask the configured CLI, exposing only display fields to WebView2."""
-    if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
+    binary = codex_path.resolve(binary)
+    if not binary:
         return dict(error='请在运行设置中指定 Codex 路径')
     peer = Peer([binary, 'app-server', '--stdio'], str(directory), cli_environment(), stop)
     peer.timeout = 12

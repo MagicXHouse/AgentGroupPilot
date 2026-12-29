@@ -143,7 +143,7 @@ function runtimePanel(report) {
     <div class="grow"></div>${pending ? '' : btn('checkRuntime', icon('follow', 14) + '重新检查', 'button compact')}</div>
     <div class="fine">Codex · ${esc(label)} ${time}</div>
     <div class="fine ${!pending && !ok ? 'err' : ''}">${esc(pending ? '正在验证沙箱能否运行本地命令…' : message)}</div>
-    <small>${dsh}自检使用已保存的设置，不发送消息或调用模型。</small>`
+    <small>${dsh}自检不发送消息或调用模型。</small>`
 }
 function showRuntimeHealth() {
   const panel = $('#runtime-health')
@@ -161,7 +161,8 @@ function runtimes() {
     '运行设置',
     `<div class="fine">使用本机 CLI 的登录状态。程序路径只保存在本机，请仅选择你信任的官方工具。</div>
  ${runtimeHealth ? `<div class="box" id="runtime-health" role="status">${runtimePanel(runtimeHealth)}</div>` : ''}
- ${field('Codex 程序', 'codex', s.codex, 0, 'codex.exe 的完整路径')}
+ ${field('Codex 程序', 'codex', s.codex, 0, '留空自动查找，或填写 codex.exe 的完整路径')}
+ <small>路径失效时自动查找新版 Codex。通过验证后，等团队空闲时保存。</small>
  ${field('Codex 模型（留空沿用本机设置）', 'codexModel', s.codexModel)}
  ${field('DeepSeek Harness 程序', 'dsh', s.dsh, 0, 'dsh.cmd 或 dsh.exe 的完整路径')}
  ${field('DeepSeek 模型', 'model', s.model)}
@@ -2168,6 +2169,15 @@ function sync(event) {
       break
     case 'board':
       if (packet.rev <= revision && store) return
+      if (packet.codexRepaired && store && packet.rev === revision + 1) {
+        // A background repair must not dismiss a dialog or overwrite a draft.
+        const input = $('[name=codex]', overlay)
+        if (input && input.value === (store.settings.codex || '')) input.value = packet.board.settings.codex
+        store.settings.codex = packet.board.settings.codex
+        revision = packet.rev
+        if (home && runtimeHealth && !runtimeHealth.pending && !runtimeHealth.ok) command('checkRuntime')
+        return
+      }
       if (view !== 'none') {
         dismissModal()
         msg('另一窗口已修改配置，本窗已同步')

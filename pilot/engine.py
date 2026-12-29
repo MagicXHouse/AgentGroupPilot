@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 
-from . import account, runtimes
+from . import account, codex_path, runtimes
 from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
 
 ACTIVE = ('running', 'waiting', 'stopping')
@@ -41,6 +41,7 @@ class Engine:
         self.account_binary = None
         self.check_stop = threading.Event()
         self.check_thread = None
+        self.pending_codex = None
         self.db = sqlite3.connect(self.directory / 'pilot.sqlite3', check_same_thread=False)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS board(rev INTEGER, value TEXT);
@@ -156,10 +157,35 @@ class Engine:
                 result = dict(ok=False, message=str(exc)[:420] or '检查失败，请重试。')
             with self.lock:
                 if not stop.is_set():
+                    if result.get('ok') and result.get('codexPath'):
+                        self._verified_codex(board['settings'].get('codex', ''), result['codexPath'])
                     self.emit(dict(kind='runtimeCheck', target='main', label=label, checkedAt=time.time(), **result))
 
         self.check_thread = threading.Thread(target=check, daemon=True)
         self.check_thread.start()
+
+    def _verified_codex(self, saved, binary):
+        with self.lock:
+            if self.board['settings'].get('codex', '') == saved:
+                self.pending_codex = saved, binary
+                self._save_codex_if_idle()
+
+    def _save_codex_if_idle(self):
+        # An active chain owns its settings snapshot. Merge only the path into
+        # the latest board once all chains finish, without closing open editors.
+        if self.active or not self.pending_codex:
+            return
+        saved, binary = self.pending_codex
+        self.pending_codex = None
+        settings = self.board['settings']
+        if (settings.get('codex', '') != saved or codex_path.valid(saved)
+                or not codex_path.valid(binary)):
+            return
+        board = dict(self.board, settings=dict(settings, codex=binary))
+        try:
+            self._store(board, self.rev, codex_repaired=True)
+        except sqlite3.Error:
+            self.emit(dict(kind='error', target='main', message='已找到 Codex，路径保存失败，请稍后重新检查。'))
 
     def _publish_account(self, **changes):
         self.account_info = {**self.account_info, **changes}
@@ -257,7 +283,7 @@ class Engine:
         self.rev, self.board = rev + 1, board
         self.emit(dict(kind='flowDeleted', flow=key, closed=closed, board=board, rev=self.rev))
 
-    def _store(self, board, rev):
+    def _store(self, board, rev, *, codex_repaired=False):
         if rev != self.rev:
             raise ValueError('其他窗口刚保存了修改，本窗已同步，请重试')
         if self.board and not {f['key'] for f in self.board['flows']}.issubset(
@@ -282,7 +308,7 @@ class Engine:
             self.db.execute('INSERT INTO board VALUES(?,?)',
                             (rev + 1, json.dumps(board, ensure_ascii=False)))
         self.rev, self.board = rev + 1, board
-        self.emit(dict(kind='board', board=board, rev=self.rev))
+        self.emit(dict(kind='board', board=board, rev=self.rev, codexRepaired=codex_repaired))
 
     def _retry_request(self, req):
         """Rebuild a failed user request, never a peer's private feedback."""
@@ -363,6 +389,7 @@ class Engine:
                 self.active.pop(chain.id, None)
                 self.busy = {k: v for k, v in self.busy.items() if v != chain.id}
                 self.threads.discard(threading.current_thread())
+                self._save_codex_if_idle()
 
     def _branch(self, chain, ctx, job, ancestors):
         node, run = ctx[2:4]
@@ -452,7 +479,8 @@ class Engine:
         filtered = [m for m in peers if m['id'] in permissions]
         docs = materials(cwd, node['docs'])
         config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d],
-                      on_limits=self._limits_updated, previous_turn=previous_turn)
+                      on_limits=self._limits_updated, previous_turn=previous_turn,
+                      on_codex_path=self._verified_codex)
         prompt = build_prompt((flow, task, node, run, filtered), cwd, job['source'],
                               job['text'], bool(permissions), docs, facing_user=facing_user)
 

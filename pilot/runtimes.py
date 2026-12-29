@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from . import references
+from . import codex_path, references
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WINDOWS = os.name == 'nt'
@@ -17,7 +17,7 @@ WINDOWS = os.name == 'nt'
 
 def detect():
     return {
-        'codex': os.getenv('AGP_CODEX') or shutil.which('codex.exe') or shutil.which('codex') or '',
+        'codex': codex_path.resolve(),
         'dsh': os.getenv('AGP_DSH') or shutil.which('dsh') or '',
         'model': 'deepseek-v4-flash',
         'codexModel': '',
@@ -172,19 +172,23 @@ def open_codex(binary, cwd, writable, stop, experimental=False):
 
 
 def check_environment(settings, cwd, writable, stop):
-    """Diagnostics use saved executables only and never open a model session."""
-    binary = Path(settings.get('codex') or '')
+    """Use local settings and discovery only. Never open a model session."""
+    saved = settings.get('codex', '')
+    binary = codex_path.resolve(saved)
     dsh = Path(settings.get('dsh') or '')
     report = dict(ok=False, deepseek=bool(dsh.is_absolute() and dsh.is_file()))
-    if not binary.is_absolute() or not binary.is_file():
-        report['message'] = '请先设置有效的 Codex 程序路径。'
+    if not binary:
+        report['message'] = '未找到 Codex，请确认安装完成后重新检查，或在下方填写 codex.exe 的完整路径并保存。'
     else:
         try:
-            peer, mxc = open_codex(str(binary), cwd, writable, stop)
+            peer, mxc = open_codex(binary, cwd, writable, stop)
             peer.close(True)
             report.update(ok=True, mxc=mxc, message=(
                 '默认沙箱初始化失败，已通过 MXC 验证命令执行和目录读取。' if mxc else
                 '已通过命令执行和目录读取检查。' if WINDOWS else '已连接 Codex 服务。'))
+            if binary != saved:
+                report['codexPath'] = binary
+                report['message'] = '已自动找到并验证 Codex 程序。' + report['message']
         except (OSError, RuntimeError) as exc:
             report['message'] = str(exc)[:420]
     return report
@@ -329,7 +333,8 @@ def cli_environment():
 
 def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     is_codex = tool == 'Codex'
-    binary = config['codex' if is_codex else 'dsh']
+    saved = config.get('codex', '')
+    binary = codex_path.resolve(saved) if is_codex else config['dsh']
     if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
         raise ValueError('未找到 ' + tool + '，请在画布的「运行设置」指定程序路径')
     mode = 'workspace-write' if writable else 'read-only'
@@ -346,6 +351,8 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     try:
         params = (peer, str(cwd), mode, model, session, prompt, track, progress)
         if is_codex:
+            if binary != saved and config.get('on_codex_path'):
+                config['on_codex_path'](saved, binary)
             answer = codex(*params, roots=config.get('references', ()), on_limits=config.get('on_limits'),
                            previous_turn=config.get('previous_turn'))
         else:

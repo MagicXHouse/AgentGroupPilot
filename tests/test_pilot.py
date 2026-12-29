@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pilot import references, runtimes
 from pilot.coordination import REPLY_MARKER, context, delegation, materials, split_reply
@@ -313,6 +313,39 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(reopened.board, self.engine.board)
         finally:
             reopened.close()
+
+    def test_codex_update_mid_session_waits_for_idle_and_keeps_other_changes(self):
+        self.engine.runner = runtimes.run
+        self.engine.board['settings'] = dict(codex='missing', codexModel='chosen')
+        binary = self.path / 'new.exe'
+        binary.touch()
+        started, release = threading.Event(), threading.Event()
+
+        def chat(*args, **kwargs):
+            started.set()
+            return 'done' if release.wait(4) else 'timed out'
+
+        with patch.dict('os.environ', AGP_CODEX=str(binary)), patch.object(runtimes, 'open_codex') as start, \
+                patch.object(runtimes, 'codex', side_effect=chat) as turn:
+            start.return_value = (Mock(), False)
+            self.ask()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.engine.rev, 1)
+                self.assertEqual(self.engine.board['settings']['codex'], 'missing')
+                moved = deepcopy(self.engine.board)
+                moved['flows'][0]['members'][0]['x'] = 123
+                self.engine.handle(dict(window='main', cmd='save', rev=1, board=moved))
+                self.assertEqual(self.engine.rev, 2)
+            finally:
+                release.set()
+            job, = self.finish()
+            self.assertEqual(job['answer'], 'done')
+            turn.assert_called_once()
+            self.assertEqual(start.call_args.args[0], str(binary))
+            self.assertEqual(self.engine.rev, 3)
+            self.assertEqual(self.engine.board['settings'], dict(codex=str(binary), codexModel='chosen'))
+            self.assertEqual(self.engine.board['flows'][0]['members'][0]['x'], 123)
 
     def test_account_refresh_is_shared_nonblocking_and_keeps_newer_limits(self):
         release = threading.Event()

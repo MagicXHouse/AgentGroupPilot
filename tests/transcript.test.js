@@ -234,6 +234,34 @@ test('dispatch stays hidden from streaming through failure and manual forwarding
   assert.match(transcript([manual, work, final]), /正式讲解/)
 })
 
+test('automatic path repair updates an untouched setting and preserves drafts and dialogs', () => {
+  const values = vm.runInContext(`(() => {
+    const before = { store, revision, view, query: overlay.querySelector }
+    const input = { value: 'old' }
+    try {
+      overlay.querySelector = () => input
+      store = { settings: { codex: 'old', codexModel: 'chosen' } }
+      revision = 1
+      view = '运行设置'
+      const repair = (rev, codex) => sync({ data: {
+        kind: 'board', codexRepaired: true, rev, board: { settings: { codex } },
+      } })
+      repair(2, 'updated')
+      const first = input.value
+      input.value = 'my draft'
+      repair(3, 'latest')
+      repair(2, 'stale')
+      return [first, input.value, store.settings.codex, store.settings.codexModel, revision, view]
+    } finally {
+      store = before.store
+      revision = before.revision
+      view = before.view
+      overlay.querySelector = before.query
+    }
+  })()`, page)
+  assert.deepEqual([...values], ['updated', 'my draft', 'latest', 'chosen', 3, '运行设置'])
+})
+
 test('Markdown is local, multiline and safe to render as a reply', () => {
   const answer =
     '## 标题\n\n- **重点**\n- `代码`\n\n---\n\n> 引用\n\n|列|\n|---|\n|值|\n\n```cpp\nif (a < b) {}\n```\n\n[文档](https://example.org/)\n\n![图片](https://example.org/p.png)\n\n<button data-act="send">按钮</button>'
