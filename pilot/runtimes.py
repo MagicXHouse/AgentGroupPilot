@@ -13,6 +13,7 @@ from . import codex_path, models, references
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WINDOWS = os.name == 'nt'
+PROBE_SECONDS = 30
 
 
 def detect():
@@ -131,23 +132,34 @@ def probe_sandbox(peer, cwd, writable):
     policy = dict(type='workspaceWrite' if writable else 'readOnly', networkAccess=False)
     result = peer.call('command/exec', dict(
         command=[str(shell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-        cwd=str(cwd), timeoutMs=8000, sandboxPolicy=policy))
-    if (not isinstance(result, dict) or result.get('exitCode') != 0
-            or str(result.get('stdout', '')).strip() != 'AGP_PROBE_OK'):
-        raise RuntimeError('沙箱未能读取工作目录，请检查目录权限和 PowerShell')
+        cwd=str(cwd), timeoutMs=PROBE_SECONDS * 1000, sandboxPolicy=policy))
+    if not isinstance(result, dict):
+        raise RuntimeError('运行服务未返回有效的沙箱自检结果。')
+    # command/exec returns a normal RPC response with exit code 124 on timeout.
+    if result.get('exitCode') == 124:
+        raise TimeoutError('沙箱自检命令超时')
+    if result.get('exitCode') != 0:
+        error = str(result.get('stderr', '')).lower()
+        if any(s in error for s in ('access denied', 'access is denied', 'unauthorizedaccess', '拒绝访问')):
+            raise PermissionError('沙箱访问工作目录被拒绝，请检查目录权限。')
+        raise RuntimeError('沙箱自检命令执行失败，请检查工作目录和 PowerShell。')
+    if str(result.get('stdout', '')).strip() != 'AGP_PROBE_OK':
+        raise RuntimeError('未收到沙箱自检成功标记，请检查 PowerShell 输出。')
 
 
 def open_codex(binary, cwd, writable, stop, experimental=False):
-    """Only retry provisioning, never a thread, a prompt or an access denial."""
+    """Retry only the preflight. No thread or prompt has been opened here."""
     args = [binary, 'app-server', '--stdio']
-    for mxc in ((False, True) if WINDOWS else (False,)):
+    mxc = retried = False
+    while True:
         if stop.is_set():
             raise InterruptedError('已停止')
         options = ['-c', 'windows.sandbox="mxc"'] if mxc else []
         peer = Peer(args + options, str(cwd), cli_environment(), stop)
         ready = False
         try:
-            peer.timeout = 15
+            # Leave time for the CLI to report the command's own timeout.
+            peer.timeout = PROBE_SECONDS + 5 if WINDOWS else 15
             initialize_codex(peer, experimental)
             if WINDOWS:
                 try:
@@ -156,6 +168,7 @@ def open_codex(binary, cwd, writable, stop, experimental=False):
                     if not mxc and any(reason in str(exc).lower() for reason in (
                             'app runtime provisioning service is unavailable',
                             'orchestrator_helper_exit_nonzero')):
+                        mxc = True
                         continue
                     raise
             if stop.is_set():
@@ -166,8 +179,17 @@ def open_codex(binary, cwd, writable, stop, experimental=False):
         except InterruptedError:
             raise
         except (OSError, RuntimeError) as exc:
-            scope = '默认沙箱和 MXC' if mxc else '默认环境'
-            raise RuntimeError(f'Codex {scope}自检失败，未发送给模型。请检查运行设置。{exc}') from exc
+            if WINDOWS and isinstance(exc, TimeoutError):
+                if not retried:
+                    # Discard the timed-out peer and retry in the same sandbox.
+                    retried = True
+                    continue
+                detail = (f'已自动重试一次，仍然超时（自检命令限时 {PROBE_SECONDS} 秒）。'
+                          '请稍后在「运行设置」中重新检查。')
+            else:
+                detail = str(exc)
+            scope = 'MXC 沙箱' if mxc else '默认环境'
+            raise RuntimeError(f'Codex {scope}自检失败，未发送给模型。{detail}') from exc
         finally:
             if not ready:
                 peer.close(False)

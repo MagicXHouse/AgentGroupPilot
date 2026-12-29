@@ -11,6 +11,7 @@ from pilot.engine import Engine
 
 UNAVAILABLE = 'command/exec · windows sandbox: app runtime provisioning service is unavailable'
 OK = dict(exitCode=0, stdout='AGP_PROBE_OK\r\n')
+TIMED_OUT = dict(exitCode=124, stdout='', stderr='')
 
 
 class FakePeer:
@@ -24,6 +25,7 @@ class FakePeer:
     def call(self, method, params, **kwargs):
         self.calls.append((method, params))
         if method == 'command/exec':
+            self.probe_timeout = self.timeout
             if isinstance(self.probe, Exception):
                 raise self.probe
             return self.probe
@@ -102,8 +104,71 @@ class HealthTests(unittest.TestCase):
             self.assertTrue(peer.closed)
             self.assertNotIn('thread/start', dict(peer.calls))
 
-    def test_dont_switch_on_access_denial_timeout_or_invalid_output(self):
-        for result in (RuntimeError('access denied'), TimeoutError(), dict(exitCode=0, stdout=''),
+    def test_mxc_timeout_retries_only_the_probe_before_sending_once(self):
+        with self.fake(RuntimeError(UNAVAILABLE), TIMED_OUT, OK):
+            self.assertEqual(self.send(), 'ok')
+        first, timed_out, recovered = self.peers
+        self.assertIn('windows.sandbox="mxc"', timed_out.args)
+        self.assertEqual(timed_out.args, recovered.args)
+        self.assertEqual(dict(timed_out.calls)['command/exec'], dict(recovered.calls)['command/exec'])
+        for peer in self.peers:
+            probe = dict(peer.calls)['command/exec']
+            self.assertEqual(probe['timeoutMs'], 30000)
+            self.assertGreater(peer.probe_timeout, 30)
+            self.assertEqual(probe['sandboxPolicy'], dict(type='readOnly', networkAccess=False))
+            self.assertTrue(peer.closed)
+        self.assertEqual(recovered.timeout, 90)
+        for peer in (first, timed_out):
+            self.assertNotIn('thread/start', dict(peer.calls))
+        self.assertEqual([m for m, _ in recovered.calls].count('turn/start'), 1)
+
+    def test_rpc_timeout_retries_same_sandbox_and_write_policy(self):
+        with self.fake(TimeoutError('late RPC'), OK):
+            report = runtimes.check_environment(self.settings, self.cwd, True, self.stop)
+        self.assertTrue(report['ok'])
+        self.assertFalse(report['mxc'])
+        first, second = self.peers
+        self.assertEqual(first.args, second.args)
+        self.assertEqual(first.calls, second.calls)
+        self.assertEqual(first.calls[-1][1]['sandboxPolicy'], dict(type='workspaceWrite', networkAccess=False))
+        self.assertTrue(first.closed and second.closed)
+
+    def test_slow_initialization_gets_a_fresh_peer_before_probing(self):
+        with self.fake(OK, OK), patch.object(runtimes, 'initialize_codex', side_effect=[TimeoutError(), None]):
+            report = runtimes.check_environment(self.settings, self.cwd, False, self.stop)
+        self.assertTrue(report['ok'])
+        first, second = self.peers
+        self.assertGreater(first.timeout, 30)
+        self.assertFalse(first.calls)
+        self.assertEqual([m for m, _ in second.calls], ['command/exec'])
+        self.assertTrue(first.closed and second.closed)
+
+    def test_second_timeout_explains_failure_without_sending(self):
+        with self.fake(TIMED_OUT, TIMED_OUT):
+            with self.assertRaisesRegex(RuntimeError, '未发送.*重试一次.*超时.*30 秒') as failure:
+                self.send()
+        self.assertNotIn('目录权限', str(failure.exception))
+        self.assertEqual(len(self.peers), 2)
+        for peer in self.peers:
+            self.assertTrue(peer.closed)
+            self.assertNotIn('thread/start', dict(peer.calls))
+
+    def test_stop_between_probes_prevents_retry(self):
+        with self.fake(TIMED_OUT), patch.object(FakePeer, 'close', side_effect=lambda _: self.stop.set()):
+            with self.assertRaises(InterruptedError):
+                self.send()
+        self.assertEqual(len(self.peers), 1)
+
+    def test_access_denied_reports_permissions_without_retry(self):
+        with self.fake(dict(exitCode=1, stderr='UnauthorizedAccessException')):
+            report = runtimes.check_environment(self.settings, self.cwd, True, self.stop)
+        self.assertFalse(report['ok'])
+        self.assertIn('目录权限', report['message'])
+        self.assertNotIn('超时', report['message'])
+        self.assertEqual(len(self.peers), 1)
+
+    def test_dont_switch_on_access_denial_or_invalid_output(self):
+        for result in (RuntimeError('access denied'), dict(exitCode=0, stdout=''),
                        dict(exitCode=1, stdout='AGP_PROBE_OK')):
             with self.subTest(result=result), self.fake(result):
                 with self.assertRaisesRegex(RuntimeError, '未发送'):
