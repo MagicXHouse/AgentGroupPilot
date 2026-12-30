@@ -65,6 +65,21 @@ test('workflow actions target this board only and require confirmation to stop',
   assert.deepEqual(posts.at(-1), { op: 'pilot', cmd: 'stopFlow', flow: 'team' })
 })
 
+test('resume requests are scoped to the observed attempt and blocked jobs require confirmation', () => {
+  const { run, posts, overlay } = fixture()
+  run(`Object.assign(records[0], { id:'j', flow:'team', node:'n', status:'retrying', attempt:1 })
+    controlRetry('retryNow', 'j:retrying:1')`)
+  assert.deepEqual(posts.at(-1), { op:'pilot', cmd:'retryNow', jobId:'j', status:'retrying', attempt:1, confirmed:false })
+  const n = posts.length
+  run(`records[0].status = 'blocked'
+    controlRetry('retryNow', 'j:retrying:1')
+    controlRetry('retryNow', 'j:blocked:1')`)
+  assert.equal(posts.length, n)
+  assert.match(overlay.innerHTML, /确认重试本轮/)
+  run('sheet({})')
+  assert.deepEqual(posts.at(-1), { op:'pilot', cmd:'retryNow', jobId:'j', status:'blocked', attempt:1, confirmed:true })
+})
+
 test('a paused pane sends only explicit read-only chat even with an outdated checkbox', () => {
   const { run, posts } = fixture('a')
   run(`flowModes = { team: 'paused' }

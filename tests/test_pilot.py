@@ -188,6 +188,14 @@ class PilotTests(unittest.TestCase):
             dict(name='one', reply='reply-one'), dict(name='two', reply='reply-two')])
 
     def test_failed_child_does_not_trigger_summary(self):
+        failed, finished = threading.Event(), threading.Event()
+        def observe(event):
+            status = event.get('job', {}).get('status')
+            if status == 'retrying':
+                failed.set()
+            elif status == 'done':
+                finished.set()
+        self.engine.emit = observe
         def reply(text):
             if '来自你' in text:
                 return send('one', 'two')
@@ -196,9 +204,15 @@ class PilotTests(unittest.TestCase):
             return 'ok'
         self.reply = reply
         self.ask()
+        self.assertTrue(failed.wait(3) and finished.wait(3))
+        with self.engine.lock:
+            parent, child, other = self.engine.jobs.values()
+            self.assertEqual((parent['status'], child['status']), ('waiting', 'retrying'))
+        self.engine.handle(dict(window='w', cmd='stop', chain=parent['chain']))
         jobs = self.finish()
-        self.assertEqual([j['status'] for j in jobs], ['failed', 'failed', 'done'])
+        self.assertEqual([j['status'] for j in jobs], ['stopped', 'stopped', 'done'])
         self.assertEqual(len(self.calls), 3)
+        self.assertFalse(any('来自协作回传' in call[2] for call in self.calls))
 
     def test_all_or_nothing_permissions(self):
         self.reply = lambda text: send('one', 'unknown')
@@ -285,14 +299,20 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.calls[-1][1], 'branch')
 
     def test_retry_replays_user_text_only_and_refuses_private_feedback(self):
+        failed = threading.Event()
+        self.engine.emit = lambda e: failed.set() if e.get('job', {}).get('status') == 'blocked' else None
         def reply(text):
             if '来自协作回传' in text:
                 raise RuntimeError('failed summary')
             return 'review' if '来自boss' in text else send('one')
         self.reply = reply
         self.ask(text='user request')
+        self.assertTrue(failed.wait(3))
+        root, peer, summary = self.engine.jobs.values()
+        self.assertEqual(summary['status'], 'blocked')
+        self.engine.handle(dict(window='w', cmd='stop', chain=root['chain']))
         root, peer, summary = self.finish()
-        self.assertEqual(summary['status'], 'failed')
+        self.assertEqual(summary['status'], 'stopped')
         for job in (peer, summary):
             with self.assertRaises(ValueError):
                 self.ask(job['node'], cmd='retry', retryOf=job['id'])

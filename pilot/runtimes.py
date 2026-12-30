@@ -10,6 +10,7 @@ import time
 import uuid
 
 from . import codex_path, models, references
+from .recovery import PreflightError, ProviderError
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WINDOWS = os.name == 'nt'
@@ -31,6 +32,7 @@ class Peer:
 
     def __init__(self, args, cwd, env, stop):
         self.stop, self.serial = stop, 0
+        self.submitted = False
         self.inbox, self.early = queue.Queue(), []
         self.proc = subprocess.Popen(
             args, cwd=cwd, env=env, creationflags=HIDDEN,
@@ -77,6 +79,9 @@ class Peer:
         if not notify:
             self.serial += 1
             data['id'] = self.serial
+        if method in ('turn/start', 'session/prompt'):
+            # An absent acknowledgement does not prove the prompt wasn't received.
+            self.submitted = True
         self.send(data)
         if notify:
             return
@@ -85,7 +90,8 @@ class Peer:
             packet = self._next(deadline)
             if 'method' not in packet and packet.get('id') == self.serial:
                 if 'error' in packet:
-                    raise RuntimeError(method + ' · ' + str(packet['error'].get('message'))[:500])
+                    error = packet['error']
+                    raise ProviderError(method + ' · ' + str(error.get('message'))[:500], error)
                 return packet['result']
             self.early.append(packet)
 
@@ -189,7 +195,7 @@ def open_codex(binary, cwd, writable, stop, experimental=False):
             else:
                 detail = str(exc)
             scope = 'MXC 沙箱' if mxc else '默认环境'
-            raise RuntimeError(f'Codex {scope}自检失败，未发送给模型。{detail}') from exc
+            raise PreflightError(f'Codex {scope}自检失败，未发送给模型。{detail}') from exc
         finally:
             if not ready:
                 peer.close(False)
@@ -300,8 +306,8 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
         if method == 'turn/completed' and data['turn']['id'] == turn:
             end = data['turn']
             if end['status'] != 'completed':
-                error = (end.get('error') or {}).get('message', end['status'])
-                raise RuntimeError('Codex · ' + str(error)[:500])
+                error = end.get('error') or {}
+                raise ProviderError('Codex · ' + str(error.get('message', end['status']))[:500], error)
             return answer
         if data.get('turnId') != turn:
             continue
@@ -351,7 +357,7 @@ def deepseek(peer, cwd, mode, model, session, prompt, track, progress):
         if kind == 'turn/end':
             reason = info['reason']
             if reason['kind'] != 'completed':
-                raise RuntimeError('DeepSeek · ' + str(reason)[:400] + '，请检查登录和模型配置')
+                raise ProviderError('DeepSeek · ' + str(reason)[:400], reason)
             return answer
 
 
@@ -396,5 +402,9 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
             raise RuntimeError('运行时没有返回最终文本，自动协作已停止')
         completed = True
         return answer.strip()
+    except (TimeoutError, ConnectionError, ProviderError) as exc:
+        if getattr(peer, 'submitted', True) is False:
+            raise ProviderError(str(exc), getattr(exc, 'details', {}), before_send=True) from exc
+        raise
     finally:
         peer.close(completed)

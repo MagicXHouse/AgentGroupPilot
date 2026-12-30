@@ -76,6 +76,8 @@ let store = null,
 const jobStates = {
   running: ['工作中', 'run'],
   waiting: ['等回传', 'run'],
+  retrying: ['等待重试', 'warn'],
+  blocked: ['待人工处理', 'warn'],
   paused: ['已暂停', 'warn'],
   done: ['已回复', 'ok'],
   failed: ['未完成', 'warn'],
@@ -83,9 +85,11 @@ const jobStates = {
   stopping: ['停止中', 'warn'],
   unknown: ['待核对', 'warn'],
 }
-const busy = (j) => j && ['running', 'waiting', 'paused', 'stopping'].includes(j.status)
+const recovering = (j) => j && ['retrying', 'blocked'].includes(j.status)
+const busy = (j) => j && (recovering(j) || ['running', 'waiting', 'paused', 'stopping'].includes(j.status))
 const jobState = (j) =>
-  j.needsReply && j.status === 'done' ? ['待你回复', 'attention'] : jobStates[j.status]
+  j.needsReply && j.status === 'done' ? ['待你回复', 'attention'] :
+    j.status === 'failed' && j.retryReason ? ['待人工处理', 'warn'] : jobStates[j.status]
 const sessionJobs = (r, t) => records.filter((j) => j.sid === r.sid && (!t || j.task === t))
 const lastJob = (r, t) => sessionJobs(r, t).at(-1)
 const stamp = (j) => new Date(j.at * 1000).toTimeString().slice(0, 5)
@@ -361,7 +365,8 @@ function flowControls(f) {
     swaps.filter((h) => h.stage !== '等待工作流继续').length
   const status = stopping ? '正在停止' : paused
     ? finishing ? '暂停中 · 等本轮完成' : '已暂停'
-    : mode === 'stopped' ? '已停止' : groups ? '运行中' : '就绪'
+    : mode === 'stopped' ? '已停止' : jobs.some((j) => j.status === 'blocked') ? '待人工处理'
+    : jobs.some(recovering) ? '等待重试' : groups ? '运行中' : '就绪'
   const desc = paused ? '继续未完成的派工、汇总和交接' : '让本轮完成，暂停此工作流的后续派工、汇总和交接'
   const act = paused ? 'resumeFlow' : 'pauseFlow'
   return `<section class="flow-controls ${mode}" aria-label="工作流控制">
@@ -441,6 +446,7 @@ function inspector(n) {
  <div class="row">${av(n, 'lg')}<div class="grow"><div class="person ellipsis">${esc(n.name)}</div><div class="fine">${r.tool} · ${n.lead ? '工头' : '打工仔'}</div></div>${statusTag(n)}</div>
  <div class="bodycopy fine">${esc(n.job)}</div>
  ${btn('launch', icon(pos ? 'windows' : 'pop', 16) + (pos ? '定位独立窗口 · 屏 ' + (pos.screen + 1) : '打开独立窗口'), 'primary wide', n.id)}
+ ${recoveryPanel(j)}${waitingFor(j, f.members)}
  <div class="box"><div class="sectiontitle"><strong>当前会话</strong>${btn('history', '会话 ' + num(r.num) + icon('down', 13), 'textlink', n.id)}</div>
  ${kv('上下文', n.share ? '跨任务共用' : '每个任务独立')}${kv('对话轮数', r.rounds + ' 轮')}
  <div class="kv"><span>模型</span><strong>${modelReadout(n, taskOf(f), r)}</strong></div>
@@ -660,9 +666,63 @@ function failureText(job) {
     return 'Codex 原会话被占用，这条消息未发送。重试时如果仍被占用，会从上次对话创建分支，无需退出 Codex。'
   return job?.error
 }
+function countdown(seconds) {
+  const left = Math.max(0, Math.ceil(seconds))
+  const hours = Math.floor(left / 3600)
+  return (hours ? hours + ':' : '') + num(Math.floor(left / 60) % 60) + ':' + num(left % 60)
+}
+let countdownTimer
+function tickCountdown() {
+  // Only touch the timer labels. Leave the transcript, selection and draft in place.
+  const labels = $$('[data-retry-at]')
+  for (const el of labels) el.textContent = countdown(Number(el.dataset.retryAt) - Date.now() / 1000)
+  countdownTimer = labels.length ? setTimeout(tickCountdown, 1000) : null
+}
+function retryClock(job) {
+  if (job.retryLeft != null) return '已暂停 · ' + countdown(job.retryLeft)
+  if (bridge && !countdownTimer) countdownTimer = setTimeout(tickCountdown, 1000)
+  return `<span data-retry-at="${esc(job.retryAt)}">${countdown(job.retryAt - Date.now() / 1000)}</span>`
+}
+function recoveryPanel(job, detail = false) {
+  if (!recovering(job)) return ''
+  const timed = job.status === 'retrying'
+  const paused = job.retryLeft != null || flowModes?.[job.flow] === 'paused'
+  const key = [job.id, job.status, job.attempt].join(':')
+  const label = timed ? `等待重试 · 第 ${job.attempt + 1}/3 次 · ${retryClock(job)}` : '待人工处理'
+  return `<div class="failed-message recovery">
+    <strong>${label}</strong><div>${esc(job.retryReason)}</div>
+    <div class="row">${paused ? '请先继续工作流' : btn('retryNow', timed ? '立即重试' : '核对后重试', 'button compact', key)}
+    ${timed ? btn('cancelRetry', '取消重试', 'textlink compact', key) : ''}
+    ${detail ? '' : btn('record', '详情', 'textlink compact', job.id)}</div></div>`
+}
+function waitingFor(job, members) {
+  if (job?.status !== 'waiting') return ''
+  const issues = records.filter((j) => j.chain === job.chain && recovering(j))
+  if (!issues.length) return ''
+  return `<div class="failed-message">等以下成员恢复后自动汇总${issues.map((j) =>
+    `<div class="row">${btn('show', esc(members.find((m) => m.id === j.node)?.name || '查看成员'), 'textlink compact', j.node)}
+    ${statusTagFor(j)} ${j.status === 'retrying' ? retryClock(j) : ''}</div>`).join('')}</div>`
+}
+function controlRetry(cmd, key) {
+  const [jobId, status, attempt] = key.split(':')
+  const job = records.find((j) => j.id === jobId)
+  if (!recovering(job) || job.status !== status || job.attempt !== Number(attempt))
+    return msg('本轮状态已变化，请查看最新进展')
+  const submit = (confirmed) => {
+    dismissModal()
+    command(cmd, { jobId, status, attempt: job.attempt, confirmed })
+  }
+  if (status === 'retrying') return submit(false)
+  const member = person(job.node, flow(job.flow))
+  form('核对后重试', `<strong>${esc(member.name)} · ${esc(job.retryReason)}</strong>
+    <div class="err">${esc(failureText(job))}</div>
+    <p>请核对任务、原会话和已完成的操作，确认本次请求可以再次执行。只重试该成员的这一轮，成功后继续原协作。</p>`,
+    '确认重试本轮', () => submit(true))
+}
 function retryWarning(request, reply) {
   if (request !== reply || request.targets || isDispatch(request))
     return '重发会从你的原始提问重新开始协作，可能重复派工。'
+  if (reply.retryReason) return reply.retryReason + '。请确认可以再次执行本轮请求。'
   if (
     request.turn ||
     request.provider ||
@@ -673,8 +733,9 @@ function retryWarning(request, reply) {
   return ''
 }
 function failurePanel(request, reply, canRetry) {
+  if (recovering(reply)) return recoveryPanel(reply)
   if (!reply.error) return ''
-  const error = failureText(reply)
+  const error = (reply.status === 'failed' && reply.retryReason ? reply.retryReason + ' · ' : '') + failureText(reply)
   if (!canRetry || request.chatOnly || !['failed', 'stopped', 'unknown'].includes(reply.status))
     return `<div class="err">${esc(error)}</div>`
   if (records.some((j) => j.retryOf === request.id))
@@ -714,6 +775,7 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
         else if (!dispatch) body = answerHtml(reply)
         else if (expanded) body = dispatchHtml(reply, members)
         else if (busy(reply)) body = '正在协作…'
+        if (!expanded && reply.status === 'waiting') body = waitingFor(reply, members) || body
         const forward =
           canForward && !dispatch && reply.status === 'done'
             ? btn('forward', '转给同事', 'textlink compact', reply.id)
@@ -725,7 +787,7 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
           : `<div class="internal" data-chain="${esc(request.chain)}"><strong>${esc(request.source)} · ${stamp(request)}</strong><div class="prose">${formatted(readable(request))}</div></div>`
         return `${input}
  <div class="reply${expanded && dispatch ? ' dispatch' : ''}" data-chain="${esc(reply.chain)}">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(reply)}${handled}${btn('record', '详情', 'textlink compact', reply.id)}${forward}</div>
- ${branch}<div class="prose">${body || (busy(reply) ? '等待回复…' : '')}</div>${failurePanel(request, reply, human && !old)}</div></div>`
+ ${branch}<div class="prose">${body || (busy(reply) && !recovering(reply) ? '等待回复…' : '')}</div>${failurePanel(request, reply, human && !old)}</div></div>`
       })
       .join('')
   )
@@ -776,6 +838,7 @@ function chat() {
   htmlKey = draftKey(c)
   const messages = conversation(r, t.id)
   if (newTopic || !messages.hasTeam) showTeam = false
+  const internal = working && !showTeam && activeJob.task === t.id && !messages.turns.some((m) => m.reply === activeJob)
   const rounds = (showTeam ? messages.all : messages.turns).filter(
     ({ reply }) => reply.status === 'done',
   ).length
@@ -807,6 +870,7 @@ function chat() {
  ${teamButton}${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
  ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle((w.follow ? '跟随已暂停，画布正在查看其他团队「' : '本窗已固定，画布正在查看「') + taskOf().name + '」')} ${f.key === store.work && t.teamId === taskOf(f).teamId ? btn('sync', '切到画布任务') : ''}</div>` : ''}
  ${paused ? `<div class="msgband flow-notice">${icon('pauseFlow', 15)}工作流已暂停 · ${working ? '本轮结束后暂不派工或汇总' : '空闲成员可只读单聊'}${btn('back', '主画布')}</div>` : ''}
+ ${internal ? recoveryPanel(activeJob) || waitingFor(activeJob, f.members) : ''}
  <div class="chat-scroll"><div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${showTeam ? '含协作过程' : old ? '会话存档' : '本次讨论'}</div>${transcript(c, messages, showTeam)}</div></div></div>
  ${
    old
@@ -1567,16 +1631,21 @@ function showRecord(k) {
   if (j.requestedModel || j.requestedEffort)
     model = '指定 ' + modelName({ model: j.requestedModel || '默认模型', effort: j.requestedEffort })
   if (j.model) model = modelName(j)
-  const request = !home && !showTeam ? records.find((job) => job.chain === j.chain) : j
+  const request = !home && !showTeam ? records.find((job) => job.chain === j.chain && job.sid === j.sid) : j
+  const history = (j.retryLog || []).map((item, i) =>
+    `<div class="remark">第 ${i + 1} 次 · ${stamp(item)} · ${esc(item.reason)}<br>${esc(item.error)}</div>`).join('')
   const f = flow(j.flow),
     n = person(j.node, f),
     t = taskOf(f, j.task)
   dialog(
     n.name + ' · ' + jobState(j)[0],
-    `<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${j.forkedFrom ? kv('分支来源', j.forkedFrom) : ''}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div><strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
+    `${recoveryPanel(j, true)}<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${j.forkedFrom ? kv('分支来源', j.forkedFrom) : ''}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div>
+     ${history ? `<details ${recovering(j) ? 'open' : ''}><summary>失败记录 · ${j.retryLog.length} 次</summary>${history}</details>` : ''}
+     <strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
     (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
       btn('openRecord', '打开对应会话', 'primary', j.id),
   )
+  $('.modal', overlay).dataset.record = j.id
 }
 function context() {
   const { n, t, f } = resolve(id)
@@ -1693,6 +1762,10 @@ function action(el) {
       break
     case 'record':
       showRecord(k)
+      break
+    case 'retryNow':
+    case 'cancelRetry':
+      controlRetry(a, k)
       break
     case 'retry':
     case 'editRetry':
@@ -2238,6 +2311,7 @@ function sync(event) {
       if (!flowModes || !store) return
       flowModes[packet.flow] = packet.mode
       if (!home && resolve(id)?.f.key !== packet.flow) return
+      if ($('.modal', overlay)?.dataset.record) showRecord($('.modal', overlay).dataset.record)
       if (home && packet.flow === store.work && packet.mode === 'stopped') msg('工作流已停止，可重新发送消息')
       break
     case 'flowDeleted':
@@ -2325,9 +2399,12 @@ function sync(event) {
     }
     case 'job': {
       const i = records.findIndex((j) => j.id === packet.job.id)
+      const recoveryChanged = recovering(packet.job) || recovering(records[i])
       if (i < 0) records.push(packet.job)
       else records[i] = packet.job
-      if (!home && store && resolve(id)?.r.sid !== packet.job.sid) {
+      if (recoveryChanged && $('.modal', overlay)?.dataset.record === packet.job.id) showRecord(packet.job.id)
+      if (!home && store && resolve(id)?.r.sid !== packet.job.sid &&
+          !(recoveryChanged && lastJob(resolve(id)?.r || {})?.chain === packet.job.chain)) {
         countRounds()
         return
       }

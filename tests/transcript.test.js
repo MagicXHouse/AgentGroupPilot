@@ -186,6 +186,35 @@ test('one question and the final response survive multiple rounds of delegation'
   assert.match(full, /内部回复/)
 })
 
+test('recovery status identifies a missing reviewer without exposing internal messages', () => {
+  const job = { ...work, status: 'retrying', retryReason: '断网', error: 'private error',
+    retryAt: Date.now() / 1000 + 300, attempt: 1 }
+  const waiting = transcript([{ ...assign, status: 'waiting' }, job])
+  assert.match(waiting, /自动汇总/)
+  assert.match(waiting, /老师/)
+  assert.match(waiting, /等待重试/)
+  assert.doesNotMatch(waiting, /private error|准备资料|内部回复|data-act="retry"/)
+  const active = page.recoveryPanel(job)
+  assert.match(active, /第 2\/3 次/)
+  assert.match(active, /data-act="retryNow" data-k="w:retrying:1"/)
+  assert.match(active, /取消重试/)
+  const paused = page.recoveryPanel({ ...job, retryAt: null, retryLeft: 272 })
+  assert.match(paused, /已暂停 · 04:32/)
+  assert.doesNotMatch(paused, /立即重试|data-retry-at/)
+  const blocked = page.recoveryPanel({ ...job, status: 'blocked', retryReason: '<check>' })
+  assert.match(blocked, /核对后重试/)
+  assert.match(blocked, /&lt;check&gt;/)
+  assert.doesNotMatch(blocked, /取消重试|立即重试|data-retry-at/)
+})
+
+test('a pending summary retries only that round and never offers to dispatch again', () => {
+  const html = transcript([assign, work, { ...final, status: 'blocked', answer: '', attempt: 3,
+    error: 'failure', retryReason: '已达自动重试上限' }])
+  assert.match(html, /待人工处理/)
+  assert.match(html, /data-act="retryNow" data-k="end:blocked:3"/)
+  assert.doesNotMatch(html, /data-act="retry"|编辑重发|内部回复/)
+})
+
 test('old writer errors offer one click retry, but only on the original user session', () => {
   const failed = {
     ...request,

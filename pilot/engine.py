@@ -12,8 +12,9 @@ from . import account, codex_path, runtimes
 from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
 from .handoff import Handoff
 from .models import selection
+from .recovery import MAX_ATTEMPTS, plan
 
-ACTIVE = ('running', 'waiting', 'paused', 'stopping')
+ACTIVE = ('running', 'waiting', 'paused', 'stopping', 'retrying', 'blocked')
 BUDGET = 100
 
 
@@ -60,6 +61,8 @@ class Engine:
         for (value,) in self.db.execute('SELECT value FROM jobs ORDER BY rowid').fetchall():
             job = json.loads(value)
             if job['status'] in ACTIVE:
+                job.pop('retryAt', None)
+                job.pop('retryLeft', None)
                 job.update(status='unknown', error='上次运行中断，结果待核对。未自动重派。')
                 self._save(job)
             self.jobs[job['id']] = job
@@ -145,6 +148,8 @@ class Engine:
                 chain = self.active.get(request['chain'])
                 if chain:
                     self._stop_chains([chain])
+            elif cmd in ('retryNow', 'cancelRetry'):
+                self._control_retry(request)
             elif cmd in ('send', 'retry'):
                 if request['rev'] != self.rev:
                     raise ValueError('配置有变化，请核对后再发送')
@@ -153,6 +158,15 @@ class Engine:
                 self.start(request, source)
 
     def _set_mode(self, key, mode):
+        # Freeze the remaining delay synchronously, including a quick pause/resume.
+        if mode in ('paused', 'running'):
+            now = time.time()
+            for job in self.jobs.values():
+                if job['flow'] == key and job['status'] == 'retrying':
+                    if mode == 'paused':
+                        self.update(job, retryLeft=max(0, job['retryAt'] - now), retryAt=None)
+                    elif job.get('retryLeft') is not None:
+                        self.update(job, retryAt=now + job['retryLeft'], retryLeft=None)
         if mode == 'running':
             self.flow_modes.pop(key, None)
         else:
@@ -177,7 +191,7 @@ class Engine:
         self.flow_changed.notify_all()
         for job in self.jobs.values():
             if job['chain'] in ids and job['status'] in ACTIVE:
-                self.update(job, status='stopping')
+                self.update(job, status='stopping', retryAt=None, retryLeft=None)
 
     def _control_flow(self, key, cmd):
         mode = self.flow_modes.get(key)
@@ -593,7 +607,77 @@ class Engine:
             return [(child, self._new(chain, child, source, request))
                     for child, request in children]
 
+    def _control_retry(self, req):
+        # Only the worker that owns this live reservation can run the turn again.
+        job = self.jobs.get(req['jobId'])
+        if (not job or job['status'] not in ('retrying', 'blocked')
+                or job['status'] != req.get('status') or job['attempt'] != req.get('attempt')
+                or self.busy.get(job['sid']) != job['chain'] or job['chain'] not in self.active):
+            raise ValueError('该轮状态已变化，请查看最新进展。')
+        if req['cmd'] == 'cancelRetry':
+            if job['status'] != 'retrying':
+                raise ValueError('当前没有自动重试。')
+            self.update(job, status='blocked', retryAt=None, retryLeft=None, retryReason='已取消自动重试')
+        else:
+            if self.flow_modes.get(job['flow']) == 'paused':
+                raise ValueError('请先继续工作流再重试。')
+            if job['status'] == 'blocked' and req.get('confirmed') is not True:
+                raise ValueError('请核对原会话和工作目录，确认可以重试。')
+            self._begin_retry(job)
+        self.flow_changed.notify_all()
+
+    def _begin_retry(self, job):
+        self.update(job, status='running', attempt=job['attempt'] + 1, answer='', error='',
+                    retryAt=None, retryLeft=None, retryReason='')
+
     def _turn(self, chain, ctx, job, permissions, facing_user):
+        # Keep the same job, parent futures, session and dispatch budget. No replay
+        # of the root request, already completed siblings or delegation parsing.
+        while True:
+            try:
+                return self._attempt(chain, ctx, job, permissions, facing_user)
+            except InterruptedError:
+                raise
+            except (RuntimeError, OSError, ValueError) as exc:
+                with self.lock:
+                    if chain.stop.is_set() or chain.chat_only:
+                        raise
+                    if not self._wait_retry(chain, job, exc, ctx[2]['perm'] == '允许写入',
+                                            facing_user and job['source'] == '你'):
+                        raise
+
+    def _wait_retry(self, chain, job, exc, writable, direct):
+        windows = self.account_info.get('windows', []) if job['tool'] == 'Codex' else []
+        delay, reason = plan(exc, writable, windows)
+        attempt = job.get('attempt', 1)
+        if delay is not None and attempt >= MAX_ATTEMPTS:
+            delay = None
+            reason = '已达自动重试上限，请人工核对'
+        error = str(exc)[:600] or '运行失败'
+        entry = dict(at=time.time(), error=error, turn=job.get('turn'), reason=reason)
+        job.update(attempt=attempt, retryReason=reason, retryLog=[*job.get('retryLog', []), entry])
+        # Standalone questions retain edit/resend. Peer requests and summaries
+        # stay attached to the original collaboration until recovery or stop.
+        if delay is None and direct:
+            return False
+        paused = self.flow_modes.get(chain.flow) == 'paused'
+        self.update(job, status='retrying' if delay is not None else 'blocked', error=error,
+                    retryAt=time.time() + delay if delay is not None and not paused else None,
+                    retryLeft=delay if paused else None)
+        while not chain.stop.is_set():
+            if job['status'] == 'running':
+                return True
+            if direct and job['status'] == 'blocked':
+                return False
+            deadline = job.get('retryAt')
+            remaining = deadline - time.time() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                self._begin_retry(job)
+                return True
+            self.flow_changed.wait(remaining)
+        raise InterruptedError('已停止')
+
+    def _attempt(self, chain, ctx, job, permissions, facing_user):
         flow, task, node, run, peers = ctx
         with self.lock:
             self._checkpoint(chain, job, '待发送')

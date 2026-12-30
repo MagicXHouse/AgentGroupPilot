@@ -89,6 +89,15 @@ button.actline {
   gap: 5px;
   white-space: normal;
 }
+.chat > .failed-message {
+  margin: 6px 12px;
+  max-height: 30vh;
+  overflow: auto;
+  flex-shrink: 0;
+}
+[data-retry-at] {
+  font-variant-numeric: tabular-nums;
+}
 .modal .kv strong {
   overflow-wrap: anywhere;
   min-width: 0;
