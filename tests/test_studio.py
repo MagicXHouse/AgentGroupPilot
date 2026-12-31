@@ -96,3 +96,90 @@ class BudgetTests(unittest.TestCase):
         ticks = []
         runtimes.codex(peer, str(self.path), 'read-only', '', '', 'hi', Mock(), Mock(), on_usage=ticks.append)
         self.assertEqual(ticks, [50, 70])
+
+    def boot(self, replace_pin=False):
+        protection = patch.object(wecom_wire, 'protect', lambda data, **kw: data[::-1])
+        protection.start()
+        self.addCleanup(protection.stop)
+        board = pilot_board()
+        flow = deepcopy(board['flows'][0])
+        flow.update(key='film', name='制片', studio=self.config)
+        for i, m in enumerate(flow['members']):
+            m['id'] = 'm' + str(i)
+            m['folder'] = str(self.path / '制作')
+            m['perm'] = '允许写入'
+            m['to'] = ['m0'] if i else []
+            for pages in m['runs'].values():
+                pages[0]['sid'] += '-film'
+        flow['members'][0]['name'] = '总导演'
+        cfg = dict(enabled=False, flow='side', task='a', bot='bot', owner='me',
+                   members=sorted(m['id'] for m in board['flows'][0]['members']))
+        db = sqlite3.connect(self.path / 'pilot.sqlite3')
+        db.executescript('CREATE TABLE board(rev INTEGER, value TEXT); CREATE TABLE wecom_config(id INTEGER, protected BLOB);')
+        with db:
+            db.execute('INSERT INTO board VALUES(2,?)', (json.dumps(board),))
+            db.execute('INSERT INTO wecom_config VALUES(1,?)', (json.dumps(cfg).encode()[::-1],))
+        self.assertTrue(studio_install.stage(db, flow, 'side'))
+        with db:
+            board['flows'][0]['name'] = '旧窗口新修改'
+            db.execute('UPDATE board SET rev=3, value=?', (json.dumps(board),))
+            if replace_pin:
+                cfg['owner'] = 'new'
+                db.execute('UPDATE wecom_config SET protected=?', (json.dumps(cfg).encode()[::-1],))
+        db.close()
+        self.calls = []
+        self.answers = []
+        def fake(config, tool, cwd, writable, session, prompt, stop, track, progress):
+            self.calls.append((writable, prompt))
+            if config.get('on_usage'):
+                config['on_usage'](20)
+            return self.answers.pop(0) if self.answers else '完成'
+        self.engine = e = Engine(self.path, lambda _: None, fake)
+        self.addCleanup(e.close)
+        self.assertEqual(e.board['flows'][:-1], board['flows'])
+        self.assertEqual(e.board['flows'][-1], flow)
+        self.assertEqual(e.board['work'], board['work'])
+        self.assertFalse(e.db.execute("SELECT * FROM sqlite_master WHERE name='studio_install'").fetchone())
+        return e.wecom
+
+    def route(self, text, group=False):
+        with self.engine.lock:
+            result = self.engine.wecom.dispatch(('me', group), text)
+            threads = list(self.engine.threads)
+        for th in threads:
+            th.join(4)
+            self.assertFalse(th.is_alive())
+        return result
+
+    def test_replaced_binding_never_inherits_access(self):
+        self.assertNotIn('studio', self.boot(replace_pin=True).config)
+        with self.assertRaises(ValueError):
+            self.route('制片 进度')
+
+    def test_prefix_and_decision_flow(self):
+        self.boot()
+        self.assertIn('旧窗口新修改', self.route('进度'))
+        self.assertIn('私聊', self.route('制片 确认开工', True))
+        self.assertIn('先核对', self.route('制片 做一期视频'))
+        self.route('制片 调整预算 Token100')
+        self.assertFalse(self.calls)
+        self.answers = ['待你确认\n[[AGP_NEEDS_REPLY]]']
+        self.route('制片 确认开工')
+        self.assertTrue(self.calls[-1][0])
+        self.route('制片 为什么？')
+        self.assertFalse(self.calls[-1][0])
+        self.assertIn('待你确认', self.route('制片 待审批'))
+        self.route('制片 拍板 改成短版')
+        self.assertTrue(self.calls[-1][0])
+        self.assertEqual('当前任务没有待回复事项。', self.route('制片 待审批'))
+        self.assertIn('60 / 100', self.route('制片 预算'))
+        self.route('制片 继续制作')
+        self.assertIn('预算待决定', self.route('制片 预算'))
+        self.route('制片 调整预算 Token 200')
+        self.route('制片 继续制作')
+        self.assertIn('100 / 200', self.route('制片 预算'))
+        self.route('制片 结束本期')
+        self.route('制片 复盘 最近3期')
+        self.assertIn('按要求复盘', self.calls[-1][1])
+        self.assertEqual(Studio(self.config).phase, '待开工')
+        self.assertFalse(self.engine.active or self.engine.busy)

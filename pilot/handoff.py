@@ -148,6 +148,7 @@ class Handoff:
             with self.engine.lock:
                 self.checkpoint()
                 self.publish(stage)
+                self.engine.prepare_handoff_turn(flow, task, config)
             session = self.new_id if new else self.old_id
             tool = self.tool if new else old['tool']
             if tool == 'Codex':
@@ -171,8 +172,13 @@ class Handoff:
                     self.new_id = provider
                 tracked = bool(turn)
 
-            result = self.engine.runner(config, tool, cwd, False, session, prompt,
-                                        self.stop, track, lambda text: None)
+            try:
+                runner = self.engine.workflow(self.flow).runner
+                result = runner(config, tool, cwd, False, session, prompt,
+                                self.stop, track, lambda text: None)
+            finally:
+                if tracked and 'on_usage' in config and not config.pop('metered', False):
+                    config['on_usage'](None)
             self.check()
             if not tracked:
                 raise ValueError('未能确认交接会话身份。')

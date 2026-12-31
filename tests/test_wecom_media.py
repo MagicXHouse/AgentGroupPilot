@@ -9,7 +9,120 @@ from unittest.mock import Mock, patch
 
 from pilot import wecom_media as media, wecom_wire as wire
 from pilot.studio import Studio, write
+from test_wecom import callback
+import test_liaison
 import test_studio
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        fx = test_liaison.DeskTest()
+        self.addCleanup(fx.doCleanups)
+        fx.setUp()
+        self.fx = fx
+        self.bridge = fx.w
+        self.link = fx.w.link
+        self.bridge.config['enabled'] = True
+        self.path = fx.fx.path
+
+    def wait(self):
+        with self.fx.e.lock:
+            thread = self.bridge.preview_worker
+        if thread:
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+
+    def test_help_and_unavailable(self):
+        for text in ('看看人物形象', '看看分镜', '看看目前的画面', '把封面发给我', '把成片发给我', '看送审包'):
+            self.assertIn(text, self.fx.ask('帮助'))
+            self.assertIsNotNone(media.parse(text))
+        self.assertEqual(media.parse('看送审包 ep002 V10！'), media.Request('送审包', 'EP002', 'v10'))
+        self.assertIsNone(media.parse('不要发成片'))
+        self.assertIsNone(media.parse('视频做得怎么样？'))
+        self.assertIn('还没有开工', self.fx.ask('看成片'))
+        self.assertIn('不按路径', self.fx.ask(r'发我 D:\unrelated\封面.png'))
+        self.assertFalse(self.fx.fx.calls or self.fx.e.jobs)
+
+    def test_private_nonblocking_and_revalidate(self):
+        started, release = threading.Event(), threading.Event()
+
+        def slow(*a, **kw):
+            started.set()
+            release.wait(3)
+            return media.Preview('图片', [('image', b'jpg')])
+
+        with patch.object(media, 'prepare', side_effect=slow) as build:
+            for user, group in (('other', None), ('me','g')):
+                self.bridge.receive(self.link, callback('看形象', user, group))
+            build.assert_not_called()
+            self.bridge.receive(self.link, callback('看看人物形象'))
+            self.assertTrue(started.wait(2))
+            self.assertIn('正在准备', self.fx.ask('看形象'))
+            self.assertIn('狗腿子', self.fx.ask('进度'))
+            self.bridge.config['owner'] = 'different'
+            release.set()
+            self.wait()
+            self.link.post_media.assert_not_called()
+        self.assertFalse(self.fx.e.jobs)
+
+    def test_verified_delivery_no_model_or_approval(self):
+        self.fx.fx.send('做一期视频')
+        self.fx.fx.send('确认开工')
+        with patch.object(media, 'prepare', return_value=media.Preview('测试包', [('image', b'a'), ('video', b'b')])):
+            self.bridge.receive(self.link, callback('狗腿子，帮我看送审包'))
+            self.wait()
+        self.assertEqual([(c.args[:2]) for c in self.link.post_media.call_args_list],
+                         [(('me',False),'image'), (('me',False),'video')])
+        self.assertFalse(self.fx.e.jobs)
+        self.assertFalse(Studio(self.fx.fx.config).s.get('已批版本'))
+
+    def test_only_direct_edit_of_delivered_review_can_start_a_revision(self):
+        self.fx.ask('传话 做一期视频')
+        self.fx.fx.answers = ['请审片\n[[AGP_NEEDS_REPLY]]']
+        package = media.Preview('送审', [('image', b'cover'), ('video', b'movie')], ('EP001', 'v1', 'code'))
+        with patch.object(media, 'prepare', return_value=package):
+            self.fx.ask('传话 确认开工')
+            self.wait()
+            self.fx.ask('传话 第15秒的画面重新做一下？')
+            self.assertFalse(self.fx.fx.calls[-1][0])
+            self.assertIn('请审片', self.fx.ask('待审批'))
+            self.fx.ask('传话 第15秒的画面重新做一下')
+            self.wait()
+            self.assertTrue(self.fx.fx.calls[-1][0])
+            self.assertNotIn('请审片', self.fx.ask('待审批'))
+            self.assertFalse(Studio(self.fx.fx.config).s.get('已批版本'))
+
+    def test_director_sends_only_versioned_production_and_deduplicates_on_ack(self):
+        def build(config, directory, req, *, automatic, seen):
+            key = (req.ep, 'v1', 'abcd')
+            if automatic and seen(key):
+                return None
+            return media.Preview('送审', [('image', b'cover'), ('video', b'movie')], key)
+        with patch.object(media, 'prepare', side_effect=build) as prep:
+            self.fx.desktop(self.fx.crew[0], '先讨论一下\n[[AGP_RELAY]]')
+            prep.assert_not_called()
+            self.fx.ask('传话 做一期视频')
+            self.link.post_media.side_effect = [None,wire.MediaError('重试')]
+            self.fx.fx.answers = ['请看\n[[AGP_NEEDS_REPLY]]']
+            self.fx.ask('传话 确认开工')
+            self.wait()
+            self.assertEqual(self.link.post_media.call_count,2)
+            self.assertIn('请看', self.fx.ask('待审批'))
+            self.link.post_media.side_effect = None
+            self.fx.ask('传话 拍板 请修正开头')
+            self.wait()
+            self.assertEqual(self.link.post_media.call_count,4)
+            self.fx.ask('传话 继续制作')
+            self.wait()
+            self.assertEqual(self.link.post_media.call_count,4)
+            self.bridge.config['notify'] = False
+            n = prep.call_count
+            self.fx.ask('传话 继续制作')
+            self.wait()
+            self.assertEqual(prep.call_count,n)
+            self.fx.ask('看送审包')
+            self.wait()
+            self.assertEqual(self.link.post_media.call_count,6)
 
 
 class AssetTests(unittest.TestCase):

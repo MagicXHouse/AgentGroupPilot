@@ -108,10 +108,15 @@ class DeleteNodeTests(unittest.TestCase):
         self.assertEqual(self.engine.board, before)
         self.assertEqual(self.engine.rev, 1)
 
-    def test_handoff_is_protected(self):
+    def test_bound_member_and_handoff_are_protected(self):
         self.engine.handoffs['h'] = Mock(flow='f', task='b')
         self.assertEqual(self.delete(), 'reset')
         self.engine.handoffs.clear()
+        self.engine.wecom.config = dict(flow='f', members=['one'])
+        self.assertEqual(self.delete(), 'reset')
+        self.engine.wecom.config = {}
+        self.engine.board['flows'][0]['liaison'] = dict(node='one')
+        self.assertEqual(self.delete(), 'reset')
         self.assertEqual(self.engine.rev, 1)
 
     def test_racing_work_blocks_only_its_own_team_and_finishes_normally(self):
