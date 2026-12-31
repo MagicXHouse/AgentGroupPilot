@@ -58,6 +58,23 @@ def _state(job):
     return STATES.get(job['status'], '待核对')
 
 
+def team_snapshot(engine, flow, task, peers):
+    """Opt-in status for a read-only lead. No raw prompts, errors or partial output."""
+    rows = []
+    for member in peers:
+        sid = context(engine.board, flow['key'], task['id'], member['id'])[3]['sid']
+        last = next((j for j in reversed(engine.jobs.values())
+                     if (j['flow'], j['task'], j['node'], j['sid']) ==
+                     (flow['key'], task['id'], member['id'], sid)), None)
+        item = dict(成员=member['name'], 状态=_state(last) if last else '尚无工作记录')
+        if last:
+            item['开始时间'] = _stamp(last)
+            if last['status'] == 'done' and not _forwarded(last):
+                item['最近答复摘要'] = _short(last['answer'], 180)
+        rows.append(item)
+    return json.dumps(rows, ensure_ascii=False)
+
+
 def _forwarded(job):
     return bool(job.get('targets') or job['answer'].startswith('```agp'))
 

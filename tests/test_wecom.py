@@ -160,6 +160,21 @@ class BridgeTests(unittest.TestCase):
         w.job_status(chain, dict(job,status='blocked'))
         self.assertEqual(len(self.out),1)
 
+    def test_opt_in_status_context_never_wakes_peers_or_reads_another_task(self):
+        self.pair()
+        team = self.engine.board['flows'][0]
+        team['members'][0]['observeTeam'] = True
+        self.engine.jobs['old'] = dict(flow='side',task='b',node='1',sid='1b',status='done',
+                                       answer='PRIVATE_OTHER',at=1)
+        self.answer = lambda: '已核对样稿'
+        self.receive('市场猎手，PRIVATE_WORK')
+        self.finish()
+        self.receive('他们怎么样了')
+        self.finish()
+        self.assertEqual(len(self.prompts),2)
+        self.assertIn('已核对样稿', self.prompts[-1])
+        self.assertNotIn('PRIVATE', self.prompts[-1])
+
     def test_pairing_never_accepts_group_or_other_bot_or_non_user(self):
         w = self.engine.wecom
         code = '配对 ' + w.code

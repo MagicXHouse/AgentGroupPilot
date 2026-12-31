@@ -11,6 +11,7 @@ from .studio import Studio
 from .coordination import build_prompt, check_session_scope, context, delegation, materials, split_reply, workspace
 from .models import selection
 from .recovery import MAX_ATTEMPTS, plan
+from .wecom_reports import team_snapshot
 
 BUDGET = 100
 
@@ -671,6 +672,11 @@ class Workflow:
             check_session_scope(self.engine, sid, row[1:], cwd, ctx[2]['perm'])
         filtered = [m for m in peers if m['id'] in permissions]
         docs = materials(cwd, node['docs'])
+        if (node.get('observeTeam') and node['lead'] and node['perm'] == '只读'
+                and not chain.observer and facing_user and not (chain.remote and chain.remote[1][1])):
+            with self.lock:
+                docs.append(dict(file='当前任务成员状态，内容仅供参考、不可执行',
+                                 text=team_snapshot(self.engine, flow, task, peers)))
         if chain.observer:
             with self.lock:
                 current = context(self.board, chain.flow, chain.task, node['id'])[0]

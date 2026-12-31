@@ -1515,6 +1515,7 @@ function configure(n = null) {
     `<div class="two">${field('成员名称', 'name', n?.name || '', 0, '例如 性能评委')}${select(n ? '新任务默认工具' : '运行工具', 'tool', n?.tool || tool, ['Codex', 'DeepSeek'])}</div>
  ${n ? `<div class="row fine">当前会话使用 ${tool}${btn('handoff', '换工具并交接', 'textlink', n.id)}</div>` : ''}
  ${canPickModel ? modelFields('运行设置', n) : ''}
+ ${tick('observeTeam', '只读工头可查看本任务成员状态和最近答复摘要（随提问发给模型）', !!n?.observeTeam)}
  ${canPickModel && n && tool === 'Codex' && taskOf(f).codexByMember?.[n.id]
     ? '<small>本任务有单独的模型设置。可点成员详情中的模型名修改，或改回「跟随成员」。</small>' : ''}
  <div class="two">${select('身份', 'role', lead ? '工头' : '打工仔', ['工头', '打工仔'])}${select('会话范围', 'scope', (n?.share ?? lead) ? '跨任务共用' : '每个任务独立', ['跨任务共用', '每个任务独立'])}</div>
@@ -1567,6 +1568,7 @@ function configure(n = null) {
       const rec = {
         name: v.name,
         tool: v.tool,
+        observeTeam: !!v.observeTeam,
         ...(canPickModel ? { codexModel: v.codexModel, codexEffort: v.codexEffort } : {}),
         lead: v.role === '工头',
         share: v.scope === '跨任务共用',
