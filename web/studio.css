@@ -1697,6 +1697,11 @@ small,
     0 10px 40px #162c5c20,
     0 0 0 1px #e0e5ef;
 }
+.popup.node-menu {
+  min-width: 0;
+  width: 204px;
+  padding: 6px;
+}
 .popup .fine {
   font-size: 12px;
   padding: 6px 11px;

@@ -33,6 +33,27 @@ class Chain:
         return context(self.board, self.flow, self.task, node)
 
 
+def _prune_windows(board, flow, node=None):
+    """A saved layout may also contain panes from other teams or workflows."""
+    def prune(windows):
+        removed = [wid for wid, w in windows.items()
+                   if w.get('flow') == flow and (node is None or w.get('node') == node)]
+        for wid in removed:
+            del windows[wid]
+        for w in windows.values():
+            pair = w.get('compare') or {}
+            if pair.get('a') in removed or pair.get('b') in removed:
+                w.pop('compare', None)
+        return removed
+
+    closed = prune(board['windows'])
+    for layout in [*board['presets'], board.get('last')]:
+        if layout:
+            removed = prune(layout['wins'])
+            layout['rows'] = [r for r in layout['rows'] if r['id'] not in removed]
+    return closed
+
+
 class Engine:
     def __init__(self, directory, emit, runner=runtimes.run):
         self.directory, self.emit, self.runner = Path(directory), emit, runner
@@ -98,7 +119,7 @@ class Engine:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev, turnBudget=BUDGET,
                                flowModes=self.flow_modes.copy(), modelPicker=True, globalAccess=True,
-                               accessSwitch=True, dshRoots=self._dsh_roots(),
+                               accessSwitch=True, dshRoots=self._dsh_roots(), deleteNode=True,
                                handoffs=[h.snapshot() for h in self.handoffs.values()],
                                jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
                                bookmarks=True, runtimeCheck=True))
@@ -136,9 +157,13 @@ class Engine:
                 self.emit(dict(kind='bookmark', jobId=job['id'], value=job['bookmarked']))
             elif cmd == 'refreshAccount' and source == 'main' and self.board:
                 self._refresh_account()
-            elif cmd in ('save', 'deleteFlow'):
+            elif cmd in ('save', 'deleteFlow', 'deleteNode'):
                 try:
-                    if cmd == 'deleteFlow':
+                    if cmd == 'deleteNode':
+                        if source != 'main' or request.get('confirmed') is not True:
+                            raise ValueError('请在主画布确认删除节点。')
+                        self._delete_node(request)
+                    elif cmd == 'deleteFlow':
                         if source != 'main':
                             raise ValueError('请在主画布删除工作流')
                         self._delete_flow(request['flow'], request['rev'])
@@ -363,24 +388,10 @@ class Engine:
         board['flows'].remove(target)
         board['work'] = board['flows'][0]['key'] if board['flows'] else None
 
-        def prune(windows):
-            removed = [wid for wid, binding in windows.items() if binding['flow'] == key]
-            for wid in removed:
-                del windows[wid]
-            return removed
-
-        closed = prune(board['windows'])
         board['presets'] = [p for p in board['presets'] if p['flow'] != key]
-        layouts = board['presets'].copy()
-        if 'last' in board:
-            if board['last']['flow'] == key:
-                del board['last']
-            else:
-                layouts.append(board['last'])
-        for layout in layouts:
-            # A layout saved in another workflow may also include these panes.
-            removed = prune(layout['wins'])
-            layout['rows'] = [r for r in layout['rows'] if r['id'] not in removed]
+        if board.get('last', {}).get('flow') == key:
+            del board['last']
+        closed = _prune_windows(board, key)
 
         ids = [j['id'] for j in self.jobs.values() if j['flow'] == key]
         sessions = {r['sid'] for node in target['members']
@@ -398,6 +409,50 @@ class Engine:
         self.rev, self.board = rev + 1, board
         self.flow_modes.pop(key, None)
         self.emit(dict(kind='flowDeleted', flow=key, closed=closed, board=board, rev=self.rev))
+
+    def _check_team_idle(self, flow, member):
+        key = flow['key']
+        team = {t['id'] for t in flow['tasks'] if t.get('teamId') == member.get('teamId')}
+        if (any(c.flow == key and c.task in team for c in self.active.values())
+                or any(h.flow == key and h.task in team for h in self.handoffs.values())):
+            raise ValueError('团队仍在协作或交接，请等本轮结束后再操作。')
+        return team
+
+    def _delete_node(self, request):
+        key, task, ident = request['flow'], request['task'], request['node']
+        if not self.board or request['rev'] != self.rev or self.board['work'] != key:
+            raise ValueError('画布已变化，请重新确认要删除的节点。')
+        board = deepcopy(self.board)
+        flow, current, member, _, _ = context(board, key, task, ident)
+        if flow['task'] != task:
+            raise ValueError('当前任务已切换，请重新确认要删除的节点。')
+        team = self._check_team_idle(flow, member)
+
+        flow['members'].remove(member)
+        for other in flow['members']:
+            if ident in other.get('to', []):
+                other['to'].remove(ident)
+        for item in flow['tasks']:
+            if item['id'] in team:
+                item.get('codexByMember', {}).pop(ident, None)
+        if flow.get('selected') == ident:
+            flow['selected'] = next((n['id'] for n in flow['members']
+                                     if n.get('teamId') == current.get('teamId')), None)
+        closed = _prune_windows(board, key, ident)
+
+        # Keep the original messages and display name. Drop only local session
+        # bindings, never the provider's threads or the member's files.
+        if any(j.get('flow') == key and j.get('node') == ident for j in self.jobs.values()):
+            flow.setdefault('removedNames', {})[ident] = member['name']
+        sessions = [(r['sid'],) for runs in member['runs'].values() for r in runs]
+        with self.db:
+            self.db.executemany('DELETE FROM sessions WHERE sid=?', sessions)
+            self.db.executemany('DELETE FROM session_changes WHERE sid=?', sessions)
+            self.db.execute('UPDATE board SET rev=?, value=?',
+                            (self.rev + 1, json.dumps(board, ensure_ascii=False)))
+        self.rev, self.board = self.rev + 1, board
+        self.emit(dict(kind='nodeDeleted', flow=key, node=ident, closed=closed,
+                       board=board, rev=self.rev, dshRoots=self._dsh_roots()))
 
     def _dsh_roots(self):
         # The UI represents the per-member managed workspace by a blank field.
@@ -424,10 +479,7 @@ class Engine:
         old, new = (next(n for n in f['members'] if n['id'] == change['node']) for f in (flow, updated))
         if new['perm'] not in ('只读', '允许写入', runtimes.GLOBAL_ACCESS):
             raise ValueError('未知的权限设置。')
-        team = {t['id'] for t in flow['tasks'] if t.get('teamId') == old.get('teamId')}
-        if (any(c.flow == key and c.task in team for c in self.active.values())
-                or any(h.flow == key and h.task in team for h in self.handoffs.values())):
-            raise ValueError('团队仍在协作或交接，请等本轮结束后再更改权限或目录。')
+        self._check_team_idle(flow, old)
         cwd = str(workspace(self.directory, new))
         changes = []
         for scope, runs in old['runs'].items():
@@ -471,6 +523,10 @@ class Engine:
         if self.board and not {f['key'] for f in self.board['flows']}.issubset(
                 f['key'] for f in board['flows']):
             raise ValueError('请使用「删除当前工作流」并确认删除')
+        if self.board:
+            members = {(f['key'], n['id']) for f in board['flows'] for n in f['members']}
+            if any((f['key'], n['id']) not in members for f in self.board['flows'] for n in f['members']):
+                raise ValueError('请在主画布右键选择「删除节点」并确认。')
         for handoff in self.handoffs.values():
             handoff.validate(board)
         changes = self._access_change(board, change) if change is not None else []

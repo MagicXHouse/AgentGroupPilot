@@ -15,7 +15,7 @@ const rect = [0.1, 0.1, 0.9, 0.9]
 function fixture(wid = 'main') {
   const posts = []
   const stub = { addEventListener() {}, querySelector() { return null } }
-  const root = { ...stub }, overlay = { ...stub }, notice = {}, log = {}
+  const root = { ...stub, addEventListener(type, fn) { this[type] = fn } }, overlay = { ...stub }, notice = {}, log = {}
   const bridge = { ...stub, postMessage: (p) => posts.push(structuredClone(p)) }
   const page = vm.createContext({
     URLSearchParams, structuredClone, crypto: require('node:crypto').webcrypto,
@@ -35,7 +35,8 @@ function fixture(wid = 'main') {
     store.windows.a = binding(member)
     revision = 7
     hw = { screens: [{ w: 1920, h: 1080 }], slots: [{ id: 'a', screen: 0, r: rect }] }
-    records = [{ sid: 'old', task: 'first', chain: 'x', source: '你', status: 'done', answer: 'prior', provider: 'p' }]
+    records = [{ id: 'prior', flow: 'team', node: 'n', sid: 'old', task: 'first', chain: 'x', source: '你',
+      status: 'done', text: '上次提问', answer: 'prior', provider: 'p' }]
   `)
   return { run, posts, overlay, root }
 }
@@ -78,6 +79,68 @@ test('resume requests are scoped to the observed attempt and blocked jobs requir
   assert.match(overlay.innerHTML, /确认重试本轮/)
   run('sheet({})')
   assert.deepEqual(posts.at(-1), { op:'pilot', cmd:'retryNow', jobId:'j', status:'blocked', attempt:1, confirmed:true })
+})
+
+test('right-click acts on the pointed node, confirms impact and only closes matching panes after success', () => {
+  const { root, run, posts, overlay } = fixture()
+  const popup = {style:{},offsetWidth:204,offsetHeight:160}
+  const confirm = {}
+  const cancel = {focus() {}}
+  overlay.querySelector = s => s === '.mfoot' ? {querySelector:()=>cancel} : confirm
+  overlay.querySelectorAll = () => []
+  run(`canDeleteNode=true; render=()=>{}
+    globalThis.innerWidth=1000; globalThis.innerHeight=760
+    member.name='评委<img>'; flow().selected='other'
+    flow().tasks.push({id:'shared'},{id:'independent',teamId:'new'})
+    flow().members.push({...member,id:'other',lead:false,teamId:undefined})
+    store.windows.b={...store.windows.a,node:'other'}
+    hw.slots.push({id:'b',screen:0,r:rect})
+    const click=(act,k='n')=>action({dataset:{act,k}})`)
+  run("document.querySelector = s => s==='.popup' ? root.popup : null")
+  root.popup = popup
+  let prevented = 0
+  const rightClick = () => root.contextmenu({target:{closest:()=>({dataset:{node:'n'}})},
+    clientX:995,clientY:759,preventDefault(){prevented++}})
+  const count = posts.length
+  rightClick()
+  assert.equal(prevented,1)
+  assert.match(overlay.innerHTML,/评委&lt;img&gt;/)
+  assert.match(overlay.innerHTML,/data-act="deleteNode" data-k="n"/)
+  assert.equal(popup.style.left,'786px')
+  assert.equal(popup.style.top,'590px')
+  run("click('deleteNode')")
+  assert.match(overlay.innerHTML,/2 个任务/)
+  assert.match(overlay.innerHTML,/1 个独立窗口/)
+  assert.match(overlay.innerHTML,/没有工头/)
+  run("click('close')")
+  assert.equal(posts.length,count)
+  assert.equal(run("flow().selected"),'other')
+  rightClick()
+  run("click('deleteNode'); click('confirm')")
+  assert.equal(posts.length,count+1)
+  assert.deepEqual(posts.at(-1),{op:'pilot',cmd:'deleteNode',flow:'team',task:'first',node:'n',rev:7,confirmed:true})
+  assert.equal(run("person('n').name"),'评委<img>')
+  run(`const board=copy(store)
+    board.flows[0].members.shift()
+    board.flows[0].removedNames={n:member.name}
+    delete board.windows.a
+    sync({data:{kind:'nodeDeleted',board,flow:'team',node:'n',closed:['a'],rev:8}})`)
+  assert.deepEqual(posts.filter(p=>p.op==='close'),[{op:'close',id:'a'}])
+  assert.equal(run('revision'),8)
+  assert.match(run('logs().join("")'),/评委&lt;img&gt;（已删除）/)
+  overlay.querySelector=()=>({dataset:{}})
+  run("showRecord('prior')")
+  assert.match(overlay.innerHTML,/上次提问/)
+  assert.doesNotMatch(overlay.innerHTML,/data-act="openRecord"/)
+})
+
+test('node deletion is unavailable during team work or handoff, including paused jobs', () => {
+  const { run, posts, overlay } = fixture()
+  run("canDeleteNode=true; records[0].status='paused'; confirmDeleteNode(flow(),member)")
+  assert.match(overlay.innerHTML,/暂时无法删除/)
+  run("records[0].status='done'; handoffs=[h]; confirmDeleteNode(flow(),member)")
+  assert.doesNotMatch(overlay.innerHTML,/data-act="confirm"/)
+  assert.equal(posts.some(p=>p.cmd==='deleteNode'),false)
 })
 
 test('access choices keep Codex history, exclude plain document edits and preserve pinned windows', () => {

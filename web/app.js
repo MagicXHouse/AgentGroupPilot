@@ -73,6 +73,7 @@ let store = null,
   flowModes = null,
   canGrantGlobal = false,
   canSwitchAccess = false,
+  canDeleteNode = false,
   dshRoots = {},
   canBookmark = false,
   refreshTimer
@@ -431,7 +432,7 @@ const globalAccess = '全局读写'
 const accessBadge = (n) => n.perm === globalAccess ? '<span class="global-badge">全局读写</span>' : ''
 function card(n) {
   const r = current(n)
-  return `<div class="block ${selected() === n ? 'sel' : ''} ${connect === n.id ? 'source' : ''}" data-node="${n.id}" data-act="select" data-k="${n.id}" title="单击查看节点，双击打开独立窗口">
+  return `<div class="block ${selected() === n ? 'sel' : ''} ${connect === n.id ? 'source' : ''}" data-node="${n.id}" data-act="select" data-k="${n.id}" title="单击查看节点，双击打开独立窗口，右键管理节点">
  ${accessBadge(n)}
  <div class="btop">${av(n)}<div class="grow"><h3 class="ellipsis">${esc(n.name)}</h3><small>${r.tool}</small></div>${ib(editing ? 'config' : 'launch', editing ? 'settings' : 'pop', editing ? '节点设置' : '在独立窗口打开', n.id)}</div>
  <div class="bfoot spread">${statusTag(n)}<small>${r.rounds} 轮</small></div>
@@ -469,13 +470,17 @@ function inspector(n) {
  <div class="row fine" style="gap:7px;margin-top:9px">${icon('note', 15)}${docSummary(n.docs)}</div></div>
  </aside>`
 }
+function recordName(j) {
+  const f = flow(j.flow)
+  return person(j.node, f)?.name || (f.removedNames?.[j.node] || '成员') + '（已删除）'
+}
 function logs() {
   return records
     .filter((j) => j.flow === store.work && j.task === flow().task)
     .reverse()
     .map(
       (j) =>
-        `<button class="actline" data-act="record" data-k="${j.id}"><time>${stamp(j)}</time>${av(person(j.node) || {}, 'tiny')}<strong>${esc(person(j.node)?.name)}</strong>${statusTagFor(j)}${narrowTitle(failureText(j) || j.answer || j.text, 'grow')}</button>`,
+        `<button class="actline" data-act="record" data-k="${j.id}"><time>${stamp(j)}</time>${av(person(j.node) || {}, 'tiny')}<strong>${esc(recordName(j))}</strong>${statusTagFor(j)}${narrowTitle(failureText(j) || j.answer || j.text, 'grow')}</button>`,
     )
 }
 function statusTagFor(j) {
@@ -1095,16 +1100,16 @@ function dialog(title, body, foot = '', cls = '') {
   overlay.className = ''
   overlay.innerHTML = `<section class="modal ${cls}" role="dialog" aria-label="${esc(title)}"><div class="mtop"><h2 class="grow">${esc(title)}</h2>${ib('close', 'close', '关闭')}</div><div class="mcontent">${body}</div>${foot ? '<div class="mfoot">' + foot + '</div>' : ''}</section>`
 }
-function form(title, body, label, fn) {
-  dialog(title, body, btn('close', '取消', 'ghost') + btn('confirm', label, 'primary'))
+function form(title, body, label, fn, style = 'primary') {
+  dialog(title, body, btn('close', '取消', 'ghost') + btn('confirm', label, style))
   sheet = fn
 }
-function menu(anchor, body) {
-  const r = anchor.getBoundingClientRect()
+function menu(anchor, body, point) {
+  const r = point || anchor.getBoundingClientRect()
   root.inert = true
   view = 'menu'
   overlay.className = 'menu'
-  overlay.innerHTML = '<div class="popup">' + body + '</div>'
+  overlay.innerHTML = `<div class="popup${point ? ' node-menu' : ''}">${body}</div>`
   const el = $('.popup')
   el.style.left = clamp(r.left - 2, 10, innerWidth - el.offsetWidth - 10) + 'px'
   el.style.top = clamp(r.bottom + 7, 10, innerHeight - el.offsetHeight - 10) + 'px'
@@ -1563,6 +1568,29 @@ function toggleRoleEditor() {
   input.focus({ preventScroll: true })
   input.scrollIntoView({ block: 'nearest' })
 }
+function confirmDeleteNode(f, n) {
+  if (!home || !n || !membersOf(f).includes(n)) return
+  const tasks = f.tasks.filter((t) => t.teamId === n.teamId)
+  const inTeam = (item) => item.flow === f.key && tasks.some((t) => t.id === item.task)
+  if (records.some((j) => busy(j) && inTeam(j)) || handoffs?.some(inTeam)) {
+    dialog('暂时无法删除', '团队仍在协作或交接，请等本轮结束后再删除节点。', btn('close', '知道了'))
+    return
+  }
+  const request = { flow: f.key, task: f.task, node: n.id, rev: revision, confirmed: true }
+  const windows = matching(n, f).length
+  const team = tasks.length > 1 ? `共用这个团队的 ${tasks.length} 个任务都会移除该成员。` : ''
+  const panes = windows ? `将关闭该成员的 ${windows} 个独立窗口，未发送的草稿会丢失。` : ''
+  const lead = n.lead && membersOf(f).length > 1 && !membersOf(f).some((m) => m !== n && m.lead)
+  form('删除节点', `<p class="bodycopy">确定删除「<strong>${esc(n.name)}</strong>」及其连线吗？${team}</p>
+    ${lead ? '<div class="err">删除后团队将没有工头，可在其他成员的配置中重新指定。</div>' : ''}
+    <p class="bodycopy">${panes}节点配置无法恢复。</p>
+    <p class="fine">历史消息仍可在「协作动态」中查看。工作目录、必读资料和已保存的团队模板会保留。</p>`,
+    '确认删除', () => {
+      $('[data-act=confirm]', overlay).disabled = true
+      command('deleteNode', request)
+    }, 'danger')
+  $('[data-act=close]', $('.mfoot', overlay)).focus()
+}
 function confirmDelete(f) {
   const jobs = records.filter((j) => j.flow === f.key)
   if (jobs.some(busy)) {
@@ -1733,12 +1761,12 @@ function showRecord(k) {
     n = person(j.node, f),
     t = taskOf(f, j.task)
   dialog(
-    n.name + ' · ' + jobState(j)[0],
+    recordName(j) + ' · ' + jobState(j)[0],
     `${recoveryPanel(j, true)}<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${j.forkedFrom ? kv('分支来源', j.forkedFrom) : ''}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div>
      ${history ? `<details ${recovering(j) ? 'open' : ''}><summary>失败记录 · ${j.retryLog.length} 次</summary>${history}</details>` : ''}
      <strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
     (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
-      btn('openRecord', '打开对应会话', 'primary', j.id),
+      (n ? btn('openRecord', '打开对应会话', 'primary', j.id) : btn('close', '关闭', 'button')),
   )
   $('.modal', overlay).dataset.record = j.id
 }
@@ -1887,6 +1915,7 @@ function action(el) {
       const j = records.find((j) => j.id === k),
         group = flow(j.flow),
         member = person(j.node, group)
+      if (!member) return msg('节点已删除，可查看历史消息')
       const run = Object.values(member.runs)
         .flat()
         .find((r) => r.sid === j.sid)
@@ -1963,6 +1992,10 @@ function action(el) {
           '<div class="rule"></div>' +
           btn('deleteFlow', icon('trash', 16) + '删除当前工作流…', 'opt remove-flow'),
       )
+      break
+    case 'deleteNode':
+      if (!canDeleteNode) return msg('当前版本暂不支持删除节点，等工作结束后重启应用即可使用')
+      confirmDeleteNode(f, n)
       break
     case 'deleteFlow':
       confirmDelete(f)
@@ -2259,6 +2292,20 @@ document.addEventListener('keydown', (e) => {
     doSend()
   }
 })
+root.addEventListener('contextmenu', (e) => {
+  const block = e.target.closest('.block[data-node]')
+  if (!home || !block || view !== 'none' || drag?.active) return
+  const n = person(block.dataset.node)
+  if (!n || !membersOf().includes(n)) return
+  e.preventDefault()
+  menu(block,
+    `<div class="fine ellipsis">${esc(n.name)}</div>` +
+      opt('launch', '打开独立窗口', '', n.id, false, 'pop') +
+      opt('config', '配置节点', '', n.id, false, 'settings') +
+      '<div class="rule"></div>' +
+      btn('deleteNode', icon('trash', 16) + '删除节点…', 'opt remove-flow', n.id),
+    { left: e.clientX, bottom: e.clientY })
+})
 root.addEventListener('pointerdown', (e) => {
   ignoreClick = false
   const el = e.target.closest('.block')
@@ -2379,6 +2426,7 @@ function sync(event) {
     case 'hello':
       canGrantGlobal = !!packet.globalAccess
       canSwitchAccess = !!packet.accessSwitch
+      canDeleteNode = !!packet.deleteNode
       dshRoots = packet.dshRoots || {}
       canPickModel = !!packet.modelPicker
       flowModes = packet.flowModes || null
@@ -2411,6 +2459,23 @@ function sync(event) {
       if (!home && resolve(id)?.f.key !== packet.flow) return
       if ($('.modal', overlay)?.dataset.record) showRecord($('.modal', overlay).dataset.record)
       if (home && packet.flow === store.work && packet.mode === 'stopped') msg('工作流已停止，可重新发送消息')
+      break
+    case 'nodeDeleted':
+      store = packet.board
+      revision = packet.rev
+      dshRoots = packet.dshRoots || {}
+      if (!home && packet.closed.includes(id)) {
+        root.inert = true
+        return
+      }
+      if (home) {
+        dismissModal()
+        editing = false
+        connect = ''
+        layout = drag = null
+        for (const wid of packet.closed) post('close', { id: wid })
+        msg('节点已删除')
+      }
       break
     case 'flowDeleted':
       if (flowModes) delete flowModes[packet.flow]
