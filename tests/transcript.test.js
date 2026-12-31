@@ -58,6 +58,44 @@ test('turn preview locates and highlights a literal match inside a long reply', 
   assert.equal(page.turnSnippet('1 < 2', '<', 20), '1 <mark>&lt;</mark> 2')
 })
 
+test('WeCom shows the pinned scope and pairing state without saving credentials on the board', () => {
+  const result = vm.runInContext(`(() => {
+    const saved = store, old = wecom, previousView = view
+    try {
+      store = newBoard()
+      const f = flow()
+      f.name = '实验 <A>'
+      f.members = [{ id: 'l', name: '工头', lead: true }, { id: 'p', name: '销售员' }]
+      wecom = { state: 'off' }
+      wecomDialog()
+      const setup = overlay.innerHTML
+      wecom = { state: 'online', flow: f.key, task: f.task, code: '12345678', detail: '已连接' }
+      store.flows.push({ key: 'other', name: '其他工作', members: [], tasks: [] })
+      store.work = 'other'
+      wecomDialog()
+      const pairing = overlay.innerHTML
+      wecom.paired = true
+      wecomDialog()
+      return { setup, pairing, online: overlay.innerHTML, board: JSON.stringify(store) }
+    } finally {
+      dismissModal()
+      store = saved
+      wecom = old
+      view = previousView
+    }
+  })()`, page)
+  assert.match(result.setup, /name="secret" type="password"/)
+  assert.match(result.setup, /连接并配对/)
+  assert.match(result.pairing, /配对 12345678/)
+  assert.match(result.pairing, /实验 &lt;A&gt;/)
+  assert.doesNotMatch(result.pairing, /其他工作/)
+  assert.match(result.online, /绑定本群/)
+  assert.match(result.online, /团队看板.*进度 成员名.*工作日志.*今日战报/)
+  assert.doesNotMatch(result.online, /12345678|name="secret"/)
+  assert.doesNotMatch(result.board, /12345678|secret/)
+  assert.match(transcript([{ ...request, via: '企业微信', answer: '已完成' }]), /你 · 企业微信/)
+})
+
 function transcript(jobs, expanded = false, member = lead) {
   page.jobs = jobs
   vm.runInContext('records=jobs', page)

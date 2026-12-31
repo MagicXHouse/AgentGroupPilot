@@ -466,6 +466,7 @@ function rail() {
      )
    })
    .join('')}</div><div class="spacer"></div>
+ <button class="wecom-entry wide" data-act="wecom">${icon('bot', 18)}企业微信<span class="grow"></span><span id="wecom-state" class="${wecom?.state === 'online' && wecom.paired ? 'on' : ''}">${wecomLabel()}</span>${icon('right', 14)}</button>
  <div id="quota">${quotaHtml()}</div>
  <div class="screens"><button class="monitor-info wide" data-act="layout">${icon('screen2', 16)}<span class="grow" style="text-align:left">${hw.screens.length} 块显示器</span>${icon('right', 14)}</button>
  <div class="minis">${hw.screens
@@ -895,7 +896,7 @@ function transcript({ n, t, r, f, old }, messages, expanded) {
         const handled =
           reply.needsReply && !old ? btn('handled', '标为已处理', 'textlink compact', reply.id) : ''
         const input = human
-          ? `<div class="human"><small>你 · ${request.retryOf ? '重发 · ' : ''}${stamp(request)}</small><div class="bubble">${esc(request.text)}</div></div>`
+          ? `<div class="human"><small>你 · ${request.via === '企业微信' ? '企业微信 · ' : ''}${request.retryOf ? '重发 · ' : ''}${stamp(request)}</small><div class="bubble">${esc(request.text)}</div></div>`
           : `<div class="internal" data-chain="${esc(request.chain)}"><strong>${esc(request.source)} · ${stamp(request)}</strong><div class="prose">${formatted(readable(request))}</div></div>`
         return `${input}
  <div class="reply${expanded && dispatch ? ' dispatch' : ''}" data-chain="${esc(reply.chain)}">${av(n, 'sm')}<div class="grow"><div class="who">${esc(n.name)}${statusTagFor(reply)}${handled}${btn('record', '详情', 'textlink compact', reply.id)}${forward}</div>
@@ -1908,6 +1909,12 @@ function action(el) {
   if (handoffs?.length && ['tile', 'layout', 'applyLayout', 'restore', 'saveLive', 'savePlan'].includes(a))
     return msg('正在对话交接，完成后可调整布局')
   switch (a) {
+    case 'wecom':
+      wecomDialog()
+      break
+    case 'wecomAction':
+      wecomAction(k)
+      break
     case 'expandRole':
       toggleRoleEditor()
       break
@@ -2531,6 +2538,9 @@ function sync(event) {
       account = packet.account
       showAccount()
       return
+    case 'wecom':
+      updateWecom(packet.wecom)
+      return
     case 'hello':
       restorable = packet.restorable || {}
       canUpdate = !!packet.hotUpdate
@@ -2539,6 +2549,7 @@ function sync(event) {
       canDeleteNode = !!packet.deleteNode
       dshRoots = packet.dshRoots || {}
       canPickModel = !!packet.modelPicker
+      if (home) updateWecom(packet.wecom)
       flowModes = packet.flowModes || null
       handoffs = packet.handoffs || null
       canBookmark = !!packet.bookmarks

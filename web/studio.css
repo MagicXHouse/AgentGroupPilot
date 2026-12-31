@@ -621,6 +621,36 @@ small,
   flex: 1;
   min-height: 20px;
 }
+.wecom-entry {
+  gap: 8px;
+  padding: 10px;
+  font-size: 13px;
+  color: #e5ebfc;
+  border-radius: 8px;
+  margin-bottom: 6px;
+}
+#wecom-state {
+  color: #aab9d9;
+  font-size: 12px;
+}
+#wecom-state.on {
+  color: #71e2c6;
+}
+.wecom-dialog .mcontent > * {
+  flex: none;
+}
+.wecom-dialog .box {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.wecom-code {
+  user-select: text;
+  color: var(--action);
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: 1px;
+}
 #quota {
   padding: 10px 9px 15px;
   border-top: 1px solid #ffffff20;
