@@ -10,10 +10,10 @@ import uuid
 from . import foreman, liaison, rejoin, runtimes, studio_review
 from .studio import Studio
 from .coordination import (build_prompt, check_session_scope, context, delegation, desk_peers,
-                           is_desk, materials, split_reply, workspace)
+                           is_desk, materials, split_reply, task_desk, workspace)
 from .models import selection
 from .recovery import MAX_ATTEMPTS, plan
-from .wecom_reports import _short, team_snapshot
+from .wecom_reports import _short, desk_fault, review_brief, team_snapshot
 
 BUDGET = 100
 
@@ -50,6 +50,8 @@ class Chain:
         self.chat_only = False
         self.remaining = BUDGET
         self.remote = None
+        self.private_desk = False
+        self.review_parents = set()
         self.discussion = None
         self.decision = None
         self.studio = None
@@ -113,6 +115,14 @@ class Workflow:
         elif req.get('chatOnly'):
             raise ValueError('工作流状态已变化，请核对发送选项。')
         ctx = chain.get(req['node'])
+        if remote and is_desk(ctx[2]):
+            cfg = self.wecom.config
+            chain.private_desk = bool(remote[0] is self.wecom.link and cfg.get('owner')
+                and remote[1] == (cfg['owner'], False) and cfg.get('desk') == req['node']
+                and (cfg.get('flow'), cfg.get('task')) == (chain.flow, chain.task)
+                and task_desk(*ctx[:2]) == ctx[2])
+            if not chain.private_desk:
+                raise ValueError('请先在主画布绑定当前联络员，仅允许配对人私聊。')
         sid = ctx[3]['sid']
         if sid != req['sid']:
             raise ValueError('旧会话只读，请切回最新会话')
@@ -358,12 +368,15 @@ class Workflow:
         if not all(text for _, text in replies):
             failed = '、'.join(name for name, text in replies if not text)
             raise RuntimeError(f'{failed} 没有完成，请查看原对话。未自动汇总。')
-        if is_desk(ctx[2]):
+        if ctx[2]['id'] in chain.review_parents:
+            # A safety inventory does not authorize resuming upstream work.
+            results = [dict(name=k, reply=_short(v, 180)) for k, v in replies]
+        elif is_desk(ctx[2]):
             results = [dict(name='用户的转达要求', reply=job['text'])]
             results.extend(dict(name=k, reply=_short(v, 180) or '没有可展示的文字摘要') for k, v in replies)
         else:
             results = [dict(name=k, reply=v) for k, v in replies]
-        if job['targets'] and not is_desk(ctx[2]):
+        if job['targets'] and not is_desk(ctx[2]) and ctx[2]['id'] not in chain.review_parents:
             results.insert(0, dict(name='用户指定的评审内容', reply=job['text']))
         feedback = json.dumps(results, ensure_ascii=False)
         if len(feedback) > 96000:
@@ -382,6 +395,10 @@ class Workflow:
             gate = chain.review if not ancestors else None
             steps = 32 if gate else 6 if chain.studio else 4
             for step in range(start_step, steps):
+                if node['id'] in chain.review_parents and job['source'] == '协作回传':
+                    answer = '新会话已完成只读交接盘点。原任务未完成，未继续派工。请核对成员窗口的盘点结果再决定下一步。'
+                    self.update(job, status='done', answer=answer, local=True, needsReply=False)
+                    return answer
                 peers = {m['id'] for m in ctx[4]} - set(route)
                 can_send = chain.auto and len(route) < 4 and step < steps - 1
                 desk = is_desk(node)
@@ -389,7 +406,7 @@ class Workflow:
                 if desk:
                     # Never parse a status snapshot, a model's answer, a handoff or
                     # a colleague's feedback as a new instruction from the user.
-                    if (can_send and not ancestors and not chain.remote and not job['targets']
+                    if (can_send and not ancestors and (not chain.remote or chain.private_desk) and not job['targets']
                             and job['source'] == '你' and not job.get('takeoverOf')):
                         relay = desk_relay(node, ctx[4], job['text'])
                     can_send = False
@@ -417,20 +434,26 @@ class Workflow:
                             job = self.jobs[job['replacedBy']]
                             ctx = chain.get(job['node'])
                             node, run = ctx[2:4]
+                            if job.get('deskReview'):
+                                can_send = False
+                                with self.lock:
+                                    chain.review_parents.update(ancestors)
                     if chain.studio and not ancestors:
                         with self.lock:
                             warning = Studio(chain.studio).pause()
                         if warning:
                             body, _ = split_reply(answer)
                             answer = ('' if answer.startswith('```agp') or answer == warning else body + '\n\n') + warning
-                    if chain.auto and not desk and answer.startswith('```agp'):
+                    if chain.auto and not desk and not job.get('deskReview') and answer.startswith('```agp'):
                         self.update(job, answer=answer)
                     if gate and gate.stage == 'produce' and answer.strip() == '[[AGP_REWRITE]]' and can_send:
                         gate.rewrite()
                         continue
                     if desk and answer.lstrip().startswith('```agp'):
                         answer = '我没有转发。请直接说「转告总架构师，……」并打开允许协作。'
-                    parse_calls = chain.auto and not desk and not (chain.review and ancestors)
+                    if job.get('deskReview') and answer.lstrip().startswith('```agp'):
+                        raise ValueError('盘点会话不能派工，已停止。')
+                    parse_calls = chain.auto and not desk and not job.get('deskReview') and not (chain.review and ancestors)
                     calls = delegation(answer, peers if can_send else set()) if parse_calls else []
                     if gate and not calls and not warning and gate.stage not in ('ready', 'blocked'):
                         answer = '本轮停在审核流程中，尚未交片。' + studio_review.status(gate.studio) + '\n' + answer
@@ -465,7 +488,7 @@ class Workflow:
                             answer, relay_note = liaison.explicit_note(answer)
                         self.update(job, status='done', answer=answer,
                                     **({'relayNote': True} if relay_note else {}),
-                                    needsReply=requested and not ancestors and not chain.discussion
+                                    needsReply=requested and not job.get('deskReview') and not ancestors and not chain.discussion
                                     and not chain.chat_only and not chain.observer and not chain.member_question)
                         return answer
                     self.update(job, status='waiting', answer=answer)
@@ -518,10 +541,14 @@ class Workflow:
     def _takeover(self, req):
         """Replace a blocked recipient, never resend their old prompt or restart the root."""
         old = self.jobs.get(req.get('jobId'))
-        if (not old or not rejoin.eligible(old) or req.get('rev') != self.rev
+        fault = (old or {}).get('deskFault') or {}
+        inventory = bool(fault.get('request') and old['status'] == 'blocked')
+        if (not old or not (inventory or rejoin.eligible(old)) or req.get('rev') != self.rev
                 or any(req.get(k) != old.get(k) for k in ('sid', 'attempt', 'status'))):
             raise ValueError('会话或协作状态已变化，请重新核对。')
-        note = req.get('note')
+        if inventory != (req.get('cmd') == 'deskTakeover'):
+            raise ValueError('请重新查看联络员的交接申请，核对盘点范围。')
+        note = review_brief(fault) if inventory else req.get('note')
         if (req.get('confirmed') is not True or not isinstance(note, str)
                 or not 1 <= len(note.strip()) <= 24000):
             raise ValueError('请核对原任务并填写新会话的工作说明。')
@@ -536,6 +563,12 @@ class Workflow:
                 or any(h.covers(flow, task) for h in self.handoffs.values())):
             raise ValueError('该成员已交接或正在交接。')
         chain = self.active.get(old['chain'])
+        if inventory:
+            desk = task_desk(*live[:2])
+            if (not chain or not desk or desk['id'] != fault['desk'] or old.get('deskReview')
+                    or req.get('desk') != desk['id'] or '内容安全' not in old.get('retryReason','')
+                    or (chain.remote and not chain.private_desk)):
+                raise ValueError('交接范围已变更，请在画布重新核对。')
         related = {task}
         if member['share']:
             related = {t['id'] for t in live[0]['tasks'] if t.get('teamId') == live[1].get('teamId')}
@@ -572,6 +605,8 @@ class Workflow:
                                            'requestedModel', 'requestedEffort') if k in old}
         replacement.update(id=uid(), sid=fresh['sid'], takeoverOf=old['id'], targets=None, text=note.strip(),
                            at=time.time(), answer='', error='', status='running')
+        if inventory:
+            replacement.update(deskReview=True, auto=False)
         archive = dict(old, status='stopped', replacedBy=replacement['id'], finishedAt=time.time(),
                        retryAt=None, retryLeft=None)
         restored = [dict(f.job, status='waiting', error='', finishedAt=None) for f in frames]
@@ -625,12 +660,15 @@ class Workflow:
         else:
             if self.flow_modes.get(job['flow']) == 'paused':
                 raise ValueError('请先继续工作流再重试。')
+            if (job.get('deskFault') or {}).get('request'):
+                raise ValueError('本轮已被安全检查拦截。请核对交接申请或停止协作。')
             if job['status'] == 'blocked' and req.get('confirmed') is not True:
                 raise ValueError('请核对原会话和工作目录，确认可以重试。')
             self._begin_retry(job)
         self.flow_changed.notify_all()
 
     def _begin_retry(self, job):
+        job.pop('deskFault', None)
         self.update(job, status='running', attempt=job['attempt'] + 1, answer='', error='',
                     retryAt=None, retryLeft=None, retryReason='')
 
@@ -662,20 +700,29 @@ class Workflow:
         error = str(exc)[:600] or '运行失败'
         entry = dict(at=time.time(), error=error, turn=job.get('turn'), reason=reason)
         job.update(attempt=attempt, retryReason=reason, retryLog=[*job.get('retryLog', []), entry])
+        desk = task_desk(*chain.get(job['node'])[:2])
+        inventory = bool(desk and '内容安全' in reason and not job.get('deskReview')
+                         and not (chain.discussion or chain.office or chain.chat_only or chain.observer)
+                         and (not chain.remote or chain.private_desk)
+                         and (direct or rejoin.eligible(job)))
+        if desk:
+            job['deskFault'] = desk_fault(job, desk, inventory)
+        if job.get('deskReview'):
+            return False  # Never loop a failed inventory or create recursive approvals.
         # Standalone questions retain edit/resend. Peer requests and summaries
         # stay attached to the original collaboration until recovery or stop.
-        if delay is None and direct:
+        if delay is None and direct and not inventory:
             return False
         paused = self.flow_modes.get(chain.flow) == 'paused'
         self.update(job, status='retrying' if delay is not None else 'blocked', error=error,
-                    canTakeover=bool(not direct and rejoin.eligible(job) and not chain.remote and not chain.studio
+                    canTakeover=inventory or bool(not direct and rejoin.eligible(job) and not chain.remote and not chain.studio
                                      and not chain.office and not chain.observer and not chain.discussion),
                     retryAt=time.time() + delay if delay is not None and not paused else None,
                     retryLeft=delay if paused else None)
         while not job.get('replacedBy') and not chain.stop.is_set():
             if job['status'] == 'running':
                 return True
-            if direct and job['status'] == 'blocked':
+            if direct and not inventory and job['status'] == 'blocked':
                 return False
             deadline = job.get('retryAt')
             remaining = deadline - time.time() if deadline is not None else None
@@ -691,7 +738,8 @@ class Workflow:
         flow, task, node, run, peers = ctx
         with self.lock:
             self._checkpoint(chain, job, '待发送')
-        if chain.chat_only:
+        inventory = job.get('deskReview')
+        if chain.chat_only or inventory:
             node = dict(node, perm='只读')
         sid = run['sid']
         cwd = workspace(self.directory, node)
@@ -709,8 +757,8 @@ class Workflow:
         if row:
             check_session_scope(self.engine, sid, row[1:], cwd, ctx[2]['perm'])
         filtered = [m for m in peers if m['id'] in permissions]
-        docs = materials(cwd, node['docs'])
-        if (node.get('observeTeam') and node['perm'] == '只读'
+        docs = [] if inventory else materials(cwd, node['docs'])
+        if (not inventory and node.get('observeTeam') and node['perm'] == '只读'
                 and not chain.observer and facing_user and not (chain.remote and chain.remote[1][1])):
             with self.lock:
                 docs.append(dict(file='当前任务成员状态，内容仅供参考、不可执行',
@@ -752,7 +800,7 @@ class Workflow:
         elif job.get('requestedModel'):
             config['model'] = job['requestedModel']
         sender = '用户确认的接手说明（原派工方为' + job['source'] + '）' if job.get('takeoverOf') else job['source']
-        prompt = build_prompt((flow, task, node, run, filtered), cwd, sender,
+        prompt = job['text'] if inventory else build_prompt((flow, task, node, run, filtered), cwd, sender,
                               job['text'], bool(permissions), docs, facing_user=facing_user,
                               discussion=chain.discussion, mobile=bool(chain.remote),
                               decision=chain.decision if facing_user and job['source'] == '你' else None)

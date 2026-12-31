@@ -24,6 +24,14 @@ def alarm_text(flow, task, member, job, *, demo=False):
         return head + '\n模拟模型服务不可用。企微报警通道正常，本次没有调用模型或改变任务。'
     if job['status'] == 'done':
         return head + '\n刚才卡住的这一步已完成，其他成员的进度请看团队看板。'
+    why = diagnosis(job)
+    state = {'retrying':'正在等待重试', 'blocked':'协作正在等你处理', 'failed':'本轮已结束'}[job['status']]
+    progress = '，电脑端有进度记录' if job.get('checkpoints') else ''
+    return f"{head}\n{why}。{state}{progress}。"
+
+
+def diagnosis(job):
+    """Only fixed categories can reach a desk, model or alarm recipient."""
     reason = job.get('retryReason', '')
     causes = (
         ('内容安全', '模型安全检查拦截，请人工核对任务范围'),
@@ -36,10 +44,20 @@ def alarm_text(flow, task, member, job, *, demo=False):
         ('配置和工作资料', '请核对模型配置和工作资料'),
         ('已达自动重试', '已达自动重试上限'),
     )
-    why = next((msg for key, msg in causes if key in reason), '本轮未完成，请在电脑查看详情')
-    state = {'retrying':'正在等待重试', 'blocked':'协作正在等你处理', 'failed':'本轮已结束'}[job['status']]
-    progress = '，电脑端有进度记录' if job.get('checkpoints') else ''
-    return f"{head}\n{why}。{state}{progress}。"
+    return next((msg for key, msg in causes if key in reason), '本轮未完成，请在电脑查看详情')
+
+
+def desk_fault(job, desk, request):
+    points = job.get('checkpoints', [])
+    return dict(desk=desk['id'], cause=diagnosis(job), request=request,
+                count=len(points), files=sum(p['kind'] == 'files' for p in points))
+
+
+def review_brief(fault):
+    return ('本轮仅做交接盘点。先前一轮未通过内容安全检查，原任务未完成。'
+            f"本机记录了 {fault['count']} 条进度，其中 {fault['files']} 条为工具报告的文件变更。"
+            '记录条数不能证明已完成。仅只读核对现有成果及验证记录，列出有依据的结论和待确认项。'
+            '不要推断或执行原请求，不修改文件、不联网、不派工，等待用户重新明确范围。')
 
 
 def _short(text, limit):
@@ -59,7 +77,7 @@ def _state(job):
 
 
 def team_snapshot(engine, flow, task, peers):
-    """Opt-in status for a read-only lead. No raw prompts, errors or partial output."""
+    """Opt-in status for a read-only member. No raw prompts, errors or partial output."""
     rows = []
     for member in peers:
         sid = context(engine.board, flow['key'], task['id'], member['id'])[3]['sid']
@@ -69,6 +87,11 @@ def team_snapshot(engine, flow, task, peers):
         item = dict(成员=member['name'], 状态=_state(last) if last else '尚无工作记录')
         if last:
             item['开始时间'] = _stamp(last)
+            if last['status'] in ('failed', 'retrying', 'blocked'):
+                item['故障诊断'] = diagnosis(last)
+                item['进度记录数'] = len(last.get('checkpoints', []))
+                if last['status'] == 'blocked' and (last.get('deskFault') or {}).get('request'):
+                    item['交接申请'] = '等用户本人确认，仅允许新会话只读盘点。你不能批准或重发。'
             if last['status'] == 'done' and not _forwarded(last):
                 item['最近答复摘要'] = _short(last['answer'], 180)
         rows.append(item)

@@ -103,6 +103,173 @@ class BridgeTests(unittest.TestCase):
             self.assertIn('报警演练', text)
         self.assertFalse(self.prompts or self.engine.jobs)
 
+    def bind_desk(self):
+        self.action('clear')
+        board = deepcopy(self.engine.board)
+        f = board['flows'][0]
+        f['members'][0].update(name='总架构师', job='PRIVATE_ROLE')
+        f['members'][4].update(name='狗腿子', observeTeam=True, deepseekModel='deepseek-flash')
+        f['members'][4]['runs']['a'][0]['tool'] = 'DeepSeek'
+        self.engine._store(board, self.engine.rev)
+        self.action('connect', bot='bot', secret='secret-test-only', flow='side', task='a', desk='4', alerts=True)
+        self.pair()
+        self.assertEqual(self.engine.wecom.snapshot()['desk'], '4')
+
+    def flagged_desk(self, direct=False, review='盘点完成'):
+        self.bind_desk()
+        self.calls = []
+        ready = threading.Event()
+        def post(dest,text):
+            self.out.append((dest,text))
+            if '同意接手 ' in text:
+                ready.set()
+        self.engine.wecom.link.post = post
+        def run(cfg, tool, cwd, writable, session, prompt, stop, track, progress):
+            self.calls.append((tool, writable, session, prompt, cfg.get('global_access')))
+            if len(self.calls) == 1:
+                progress('PRIVATE_PARTIAL')
+                cfg['on_checkpoint']('files','PRIVATE_FILE')
+                raise RuntimeError('This content was flagged for possible cybersecurity risk 503 PRIVATE_ERROR')
+            if isinstance(review,Exception):
+                raise review
+            return review
+        self.engine.runner = run
+        if direct:
+            self.engine.handle(dict(window='main',cmd='send',rev=self.engine.rev,flow='side',task='a',
+                                    sid='0*',node='0',auto=True,text='PRIVATE_REQUEST',draft='t'))
+        else:
+            self.receive('转告总架构师，PRIVATE_REQUEST')
+        self.assertTrue(ready.wait(3), self.out)
+        with self.engine.lock:
+            old = next(j for j in self.engine.jobs.values() if j['status']=='blocked')
+            self.assertEqual(old['node'],'0')
+            self.assertTrue(old['deskFault']['request'])
+            self.assertEqual(old['deskFault']['files'],1)
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(len(self.out),1)
+            self.assertEqual(self.out[0][0],('me',False))
+            self.assertNotIn('PRIVATE',str(self.out))
+            return old,next(iter(self.engine.wecom.approvals))
+
+    def test_desk_private_approval_is_single_use_and_inventory_is_read_only(self):
+        old, code = self.flagged_desk()
+        approve = '同意接手 ' + code
+        for text in ('绑定本群',approve):
+            self.receive(text,group='g')
+        self.receive(approve,owner='stranger')
+        self.assertEqual(len(self.out),1)
+        self.receive('同意')
+        self.receive('故障诊断')
+        self.assertIn('安全检查',self.out[-1][1])
+        self.receive('进度 总架构师')
+        self.assertNotIn('PRIVATE',str(self.out))
+        self.assertEqual(len(self.calls),1)
+        self.receive(approve)
+        jobs = self.finish()
+        self.assertEqual(old['status'],'stopped')
+        replacement = self.engine.jobs[old['replacedBy']]
+        self.assertNotEqual(replacement['sid'],old['sid'])
+        self.assertTrue(replacement['deskReview'])
+        self.assertEqual(replacement['status'],'done')
+        self.assertIn('原任务未完成',jobs[-1]['answer'])
+        self.assertEqual(len(self.calls),2)
+        tool, write, session, prompt, full = self.calls[-1]
+        self.assertEqual((tool,write,session,full), ('Codex',False,'',False))
+        self.assertNotIn('PRIVATE',prompt)
+        self.assertIn('只读',prompt)
+        self.assertIn('盘点已返回',str(self.out))
+        self.receive(approve)
+        self.assertIn('失效',self.out[-1][1])
+        self.assertEqual(len(self.calls),2)
+
+    def test_desk_direct_question_requires_current_approval_and_never_executes_free_text(self):
+        old, code = self.flagged_desk(direct=True)
+        req = dict(window='main',cmd='deskTakeover',jobId=old['id'],rev=self.engine.rev,desk='4',
+                   sid=old['sid'],attempt=old['attempt'],status='blocked',confirmed=True)
+        for override in [dict(confirmed=False),dict(desk='3'),dict(attempt=3),dict(sid='old'),
+                         dict(cmd='takeover',note='other'),dict(cmd='retryNow')]:
+            with self.assertRaises(ValueError):
+                self.engine.handle(dict(req,**override))
+        self.engine.handle(dict(req,note='PRIVATE_NEW'))
+        self.finish()
+        self.assertNotIn('PRIVATE',self.calls[-1][3])
+        self.receive('同意接手 '+code)
+        self.assertIn('失效',self.out[-1][1])
+        self.assertEqual(len(self.calls),2)
+
+    def test_desk_code_expires_and_rebinding_cannot_inherit_an_incident(self):
+        old, code = self.flagged_desk()
+        w = self.engine.wecom
+        w.approvals[code] = (0,w.approvals[code][1])
+        self.receive('同意接手 '+code)
+        self.assertIn('失效',self.out[-1][1])
+        self.receive('待交接')
+        new = next(iter(w.approvals))
+        self.assertNotEqual(new,code)
+        self.action('pause')
+        self.action('resume')
+        self.receive('同意接手 '+new)
+        self.assertIn('失效',self.out[-1][1])
+        self.receive('待交接')
+        self.assertIn('没有',self.out[-1][1])
+        self.assertEqual(old['status'],'blocked')
+        self.assertEqual(len(self.calls),1)
+
+    def test_desk_inventory_denied_does_not_retry_or_spawn_another_approval(self):
+        _,code = self.flagged_desk(review=RuntimeError('flagged PRIVATE_ERROR'))
+        self.receive('同意接手 '+code)
+        jobs = self.finish()
+        self.assertFalse(self.engine.wecom.approvals)
+        self.assertEqual(len(self.calls),2)
+        self.assertTrue(any(j.get('deskReview') and j['status']=='failed' for j in jobs))
+        self.assertNotIn('PRIVATE',str(self.out))
+
+    def test_desk_is_the_only_chat_target_and_can_only_relay_to_lead(self):
+        self.bind_desk()
+        self.receive('市场猎手，进度怎样')
+        self.assertEqual([j['node'] for j in self.finish()],['4'])
+        self.receive('请转告总架构师，只核对')
+        self.assertEqual([j['node'] for j in self.finish()],['4','4','0','4'])
+        self.assertTrue(all(dest==('me',False) for dest,text in self.out))
+
+    def test_desk_nested_writable_member_inventory_does_not_wake_ancestors_or_replay_siblings(self):
+        self.bind_desk()
+        team = self.engine.board['flows'][0]
+        team['members'][1]['perm'] = '允许写入'
+        attempts = []
+        noticed = threading.Event()
+        def post(dest,text):
+            self.out.append((dest,text))
+            if '同意接手 ' in text:
+                noticed.set()
+        self.engine.wecom.link.post = post
+        def run(cfg,tool,cwd,write,session,prompt,*args):
+            attempts.append((write,prompt))
+            if '只读核对现有成果' in prompt:
+                return '只读结果'
+            if '你是": "总架构师' in prompt:
+                return '```agp\n{"send":[{"to":"1","message":"PRIVATE_A"},{"to":"2","message":"PRIVATE_B"}]}\n```'
+            if 'PRIVATE_A' in prompt:
+                raise RuntimeError('This content was flagged for possible cybersecurity risk')
+            return 'PRIVATE_SIBLING'
+        self.engine.runner = run
+        self.receive('转告总架构师，安排核对')
+        self.assertTrue(noticed.wait(3),self.out)
+        self.receive('待交接')
+        code, = self.engine.wecom.approvals
+        self.receive('同意接手 '+code)
+        jobs = self.finish()
+        self.assertEqual(len(attempts),4)
+        self.assertTrue(any(write and 'PRIVATE_A' in p for write,p in attempts))
+        inventory, = [(w,p) for w,p in attempts if '只读核对现有成果' in p]
+        self.assertFalse(inventory[0])
+        self.assertNotIn('PRIVATE',inventory[1])
+        self.assertNotIn('PRIVATE',str(self.out))
+        self.assertEqual(sum(j['node']=='2' for j in jobs),1)
+        self.assertTrue(jobs[-1]['local'])
+        self.assertFalse(jobs[-1]['needsReply'])
+        self.assertFalse(self.engine.busy)
+
     def test_private_alarm_survives_model_denial_without_resending(self):
         self.pair()
         self.action('alerts', alerts=True)

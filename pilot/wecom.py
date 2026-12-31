@@ -8,8 +8,8 @@ import threading
 import time
 
 from . import foreman, liaison, wecom_media, wecom_text, wecom_wire
-from .coordination import context, materials, workspace
-from .wecom_reports import alarm_text, report
+from .coordination import context, materials, task_desk, workspace
+from .wecom_reports import alarm_text, report, team_snapshot
 from .studio import HELP, Studio
 
 
@@ -40,6 +40,7 @@ class WeCom:
         self.engine = engine
         self.office = foreman.Office(self)
         self.config = {}
+        self.approvals = {}
         self.link = None
         self.code = ''
         self.expires = 0
@@ -78,7 +79,7 @@ class WeCom:
     def snapshot(self):
         cfg = self.config
         return dict(state=self.state, detail=self.detail, flow=cfg.get('flow'), task=cfg.get('task'),
-                    liaison=bool(cfg.get('liaison')),
+                    liaison=bool(cfg.get('liaison')), desk=cfg.get('desk'),
                     studio=(cfg.get('studio') or {}).get('flow'),
                     paired=bool(cfg.get('owner')), grouped=bool(cfg.get('group')),
                     notify=cfg.get('notify', False), alerts=cfg.get('alerts', False),
@@ -97,6 +98,7 @@ class WeCom:
 
     def close(self):
         self.office.reset()
+        self.approvals = {}
         self.code = ''
         self.sent_review = None
         self.private_note = self.interpreting = None
@@ -144,7 +146,11 @@ class WeCom:
                 bot, secret = request['bot'].strip(), request['secret'].strip()
                 if cfg or not (0 < len(bot) <= 256 and 0 < len(secret) <= 1024):
                     raise ValueError('请核对机器人信息，已有连接需先解除')
+                desk = task_desk(f, t)
+                if request.get('desk') != (desk and desk['id']):
+                    raise ValueError('联络员配置已变更，请重新打开企业微信设置核对。')
                 self.save(dict(flow=f['key'], task=t['id'], members=sorted(m['id'] for m in members),
+                               **({'desk':desk['id'], 'deskLead':desk['to'][0]} if desk else {}),
                                **({'liaison':pin} if pin else {}),
                                bot=bot, secret=secret, enabled=True, notify=request.get('notify') is True,
                                alerts=request.get('alerts') is True))
@@ -169,6 +175,7 @@ class WeCom:
                 self.save(dict(cfg, notify=request.get('notify') is True))
             elif action == 'alerts':
                 self.save(dict(cfg, alerts=request.get('alerts') is True))
+                self.approvals = {}
             elif action == 'testAlert':
                 self.test_alert()
             elif action == 'ungroup':
@@ -194,6 +201,10 @@ class WeCom:
             raise ValueError('制片任务已变更，未派工。')
         if sorted(m['id'] for m in members) != cfg['members']:
             raise ValueError('团队成员已改变，请在主画布重新绑定')
+        if cfg.get('desk'):
+            desk = task_desk(f, task)
+            if not desk or (desk['id'], desk['to'][0]) != (cfg['desk'], cfg['deskLead']):
+                raise ValueError('联络员或工头已变化，请在主画布重新核对绑定。')
         return f, task, members
 
     def test_alert(self):
@@ -238,6 +249,10 @@ class WeCom:
         except (ValueError, KeyError, StopIteration, TypeError):
             return
         text = alarm_text(f, task, member, job)
+        if cfg.get('desk') and (job.get('deskFault') or {}).get('request') and status == 'blocked':
+            text = self._proposal(job, f, task, member)
+        elif job.get('deskReview') and status == 'done':
+            text = f"【交接盘点已返回】{task['no']} · {member['name']}。请在电脑核对结果，原任务未继续。"
         if link.post((cfg['owner'], False), text) is not False:
             chain.alarms[job['node']] = status
 
@@ -286,7 +301,7 @@ class WeCom:
                     return
                 if user != owner:
                     return
-                if group and cfg.get('liaison'):
+                if group and (cfg.get('liaison') or cfg.get('desk')):
                     return
                 if group and chat != cfg.get('group'):
                     if text == '绑定本群' and not cfg.get('group') and self.accept_once(msgid):
@@ -591,12 +606,94 @@ class WeCom:
                 with self.engine.lock:
                     self.previews.pop(0)
 
+    def _proposal(self, job, f, task, member):
+        """Keep one short-lived, one-use approval per live incident, outside the board."""
+        now = time.monotonic()
+        self.approvals = {k: v for k, v in self.approvals.items()
+                          if v[0] > now and v[1]['jobId'] != job['id']}
+        key = secrets.token_hex(5)
+        fault = job['deskFault']
+        request = dict(window='wecom', cmd='deskTakeover', jobId=job['id'], rev=self.engine.rev,
+                       sid=job['sid'], attempt=job['attempt'], status='blocked', desk=fault['desk'])
+        self.approvals[key] = (now + 600, request)
+        scope = '此成员跨任务共用会话。' if member['share'] else ''
+        return (alarm_text(f, task, member, job) +
+                f"\n我查到 {fault['count']} 条进度记录，其中 {fault['files']} 条文件变更记录。"
+                f"未重发。{scope}申请由该成员的新会话只读盘点，原任务不继续。"
+                f"\n10 分钟内私聊回复「同意接手 {key}」。不回复就保持等待。")
+
+    def _desk_message(self, dest, text):
+        cfg, engine = self.config, self.engine
+        if not cfg.get('owner') or dest != (cfg['owner'],False) or not self.link or not cfg.get('enabled'):
+            return
+        f, task, members = self.bound_team()
+        desk = task_desk(f, task)
+        lead = next(m for m in members if m['lead'])
+        if text in ('帮助','/help','菜单','绑定本群'):
+            return (f"我是{desk['name']}，只接收你的私聊。直接问进度，或发「团队看板」查记录。"
+                    f"\n要派工可以说「转告{lead['name']}，具体要求」。"
+                    "\n发「待交接」查看申请并换新编号。只有「同意接手 编号」能批准只读盘点。"
+                    "\n发「测试报警」检查私聊通知。「停止协作」停止本任务所有协作。")
+        def pending(job):
+            chain = engine.active.get(job['chain'])
+            fault = job.get('deskFault') or {}
+            return (job['status']=='blocked' and job.get('canTakeover') and fault.get('request')
+                    and fault['desk']==desk['id'] and job['flow']==f['key'] and job['task']==task['id']
+                    and chain and not chain.stop.is_set()
+                    and getattr(chain,'alarm_target',None)==(self.link,cfg['owner'])
+                    and context(engine.board,f['key'],task['id'],job['node'])[3]['sid']==job['sid'])
+        if text in ('待交接','交接申请','待审批'):
+            if not cfg.get('alerts'):
+                return '请在电脑开启异常报警或从画布核对交接申请。'
+            names = {m['id']:m for m in members}
+            return '\n\n'.join(self._proposal(j,f,task,names[j['node']]) for j in engine.jobs.values()
+                               if j.get('deskFault') and pending(j)) or '当前没有需要你确认的交接。'
+        match = re.fullmatch(r'同意接手\s+([a-f0-9]{10})', text)
+        if match:
+            item = self.approvals.pop(match[1],None)
+            if (not cfg.get('alerts') or not item or item[0]<=time.monotonic()
+                    or not pending(engine.jobs[item[1]['jobId']])):
+                return '交接申请已失效或已处理，请发「待交接」核对。'
+            try:
+                engine.handle(dict(item[1],confirmed=True))
+            except ValueError:
+                return '现场状态已变化或仍有其他协作。未接手，请核对画布后发「待交接」。'
+            return '已批准本次只读盘点。新会话不会重发原任务。'
+        if re.match(r'^(同意|批准|拍板|回复|拒绝|不同意|确认接手|接手)', text):
+            return '没有执行交接。请发「待交接」查看要确认的申请。'
+        if text in ('停止协作','停止当前协作','/stop'):
+            active = [c for c in engine.active.values() if c.flow==f['key'] and c.task==task['id']]
+            for chain in active:
+                engine.handle(dict(window='wecom',cmd='stop',chain=chain.id))
+            return f'已请求停止本任务 {len(active)} 组协作。'
+        query = re.fullmatch(r'(?:团队看板|状态|查看进度|/status|故障诊断|进度(?:\s+(.+))?)', text)
+        if query:
+            peers = [m for m in members if not query[1] or m['name'] == query[1]]
+            if not peers:
+                return '请发「团队看板」核对成员姓名。'
+            lines = []
+            for item in json.loads(team_snapshot(engine, f, task, peers)):
+                if text == '故障诊断' and not item.get('故障诊断'):
+                    continue
+                info = item.get('故障诊断') or item.get('最近答复摘要')
+                row = item['成员'] + ' · ' + item['状态'] + ('。' + info if info else '')
+                if item.get('交接申请'):
+                    row += '。发「待交接」查看只读盘点申请。'
+                lines.append(row)
+            return '\n'.join(lines) or '当前会话没有待处理的异常。'
+        run = context(engine.board,f['key'],task['id'],desk['id'])[3]
+        engine.start(dict(flow=f['key'], task=task['id'], node=desk['id'], sid=run['sid'],
+                          text=text,cmd='send',auto=True),'wecom',remote=(self.link,dest))
+        return None
+
     def dispatch(self, dest, text):
         if text in ('测试报警', '报警测试', '测试告警'):
             if dest != (self.config.get('owner'), False):
                 return '请私聊机器人测试报警。'
             self.test_alert()
             return None
+        if self.config.get('desk'):
+            return self._desk_message(dest, text)
         if self.config.get('liaison'):
             return self._liaison(dest, text)
         prefix = re.match(r'^制片(?:[\s，,:：]+|$)', text)
@@ -783,6 +880,9 @@ class WeCom:
             return
         if chain.remote and chain.remote[0] is not link:
             return
+        if cfg.get('desk') and (not chain.remote or first['node'] != cfg['desk']
+                                or chain.remote[1] != (cfg['owner'], False)):
+            return
         if not chain.remote and not cfg['notify']:
             return
         last = next(j for j in reversed(self.engine.jobs.values())
@@ -794,6 +894,10 @@ class WeCom:
         else:
             dest = (cfg['owner'], False)
         name = chain.get(first['node'])[2]['name']
+        if cfg.get('desk') and last['status'] == 'done':
+            if not last.get('local') and not last.get('deskReview'):
+                link.post(dest, last['answer'])
+            return
         if last['status'] != 'done' or last['answer'].startswith('```agp'):
             if not dest[1] and getattr(chain, 'alarms', {}).get(last['node']) == 'failed':
                 return

@@ -221,6 +221,38 @@ test('manual takeover keeps flagged text out of a fresh request and refuses unco
     status:'blocked', attempt:2, note:'new', confirmed:true })
 })
 
+test('desktop liaison shows a scoped request and cannot approve without a fresh human confirmation', () => {
+  const { run, posts, overlay } = fixture()
+  run(`const desk = {name:'狗腿子',id:'d',to:['n'],lead:false,observeTeam:true,perm:'只读',
+      runs:{first:[{sid:'ds'}]}}
+    flow().members.push(desk)
+    Object.assign(records[0], {status:'blocked',canTakeover:true,attempt:1,
+      text:'PRIVATE_PROMPT',error:'PRIVATE_ERROR',retryReason:'内容安全',
+      deskFault:{desk:'d', request:true, cause:'模型安全检查拦截', count:2,files:1}})
+    offerTakeover('prior')`)
+  assert.match(run("deskNotices(flow(),taskOf(),desk)"), /狗腿子.*评委[\s\S]*审核交接/)
+  assert.doesNotMatch(run("recoveryPanel(records[0])"), /核对后重试/)
+  assert.match(overlay.innerHTML, /2 条进度.*1 条/)
+  assert.doesNotMatch(overlay.innerHTML, /PRIVATE|textarea/)
+  const start = posts.length
+  run("sheet({});revision++;sheet({confirmed:true})")
+  assert.equal(posts.length, start)
+  run("offerTakeover('prior');sheet({confirmed:true})")
+  assert.deepEqual(posts.at(-1),{op:'pilot',cmd:'deskTakeover',jobId:'prior',sid:'old',desk:'d',
+    status:'blocked',attempt:1,rev:8,confirmed:true})
+  assert.equal(run("records[0].status='stopped';deskNotices(flow(),taskOf(),desk)"),'')
+})
+
+test('desktop offers only private pairing when a task has a read-only liaison', () => {
+  const { run, overlay } = fixture()
+  run(`flow().members.push({name:'狗腿子',id:'d',to:['n'],lead:false,observeTeam:true,perm:'只读'})
+    wecom={state:'off'};wecomDialog()`)
+  assert.match(overlay.innerHTML,/仅绑定 狗腿子/)
+  run("wecom={state:'online',flow:'team',task:'first',paired:true,desk:'d',alerts:true};wecomDialog()")
+  assert.match(overlay.innerHTML,/同意接手 编号/)
+  assert.doesNotMatch(overlay.innerHTML,/绑定本群|单独提问/)
+})
+
 test('after restart the parent links to the missing review instead of replaying the original request', () => {
   const { run, posts } = fixture()
   run(`Object.assign(records[0], {id:'root', flow:'team', node:'parent', status:'stopped', error:'stopped'})

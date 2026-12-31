@@ -781,6 +781,19 @@ small,
   flex-direction: column;
   min-height: 0;
 }
+.desk-alert {
+  flex: none;
+  max-height: 27vh;
+  overflow: auto;
+  padding: 8px 14px;
+  background: #fff7e6;
+  color: #744000;
+  border-bottom: 1px solid #f4d196;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.desk-alert .row + .row { margin-top: 8px }
 .area {
   flex: 1;
   min-height: 0;

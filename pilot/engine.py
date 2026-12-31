@@ -206,7 +206,7 @@ class Engine:
                 chain = self.active.get(request['chain'])
                 if chain:
                     self._stop_chains([chain])
-            elif cmd == 'takeover':
+            elif cmd in ('takeover', 'deskTakeover'):
                 self.workflow(self.jobs.get(request.get('jobId'),{}).get('flow'))._takeover(request)
             elif cmd in ('retryNow', 'cancelRetry'):
                 self.workflow(self.jobs.get(request.get('jobId'),{}).get('flow'))._control_retry(request)

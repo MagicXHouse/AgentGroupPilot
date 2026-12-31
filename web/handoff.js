@@ -10,6 +10,42 @@ const progressLabels = { progress: '阶段说明', files: '工具报告的文件
 const needsScopeReview = (job) => job && (job.retryReason?.includes('内容安全') ||
   job.retryLog?.some((item) => item.reason?.includes('内容安全')))
 
+function deskNotices(f, t, viewer) {
+  const desk = taskDesk(f, t)
+  if (!desk || (viewer && viewer.id !== desk.id)) return ''
+  const rows = []
+  for (const n of membersOf(f, t)) {
+    const j = lastJob(current(n, t.id), t.id)
+    if (!j || j.flow !== f.key || j.node !== n.id || j.deskFault?.desk !== desk.id ||
+        !['retrying', 'blocked', 'failed'].includes(j.status)) continue
+    const request = j.deskFault.request && canTakeover(j)
+    rows.push(`<div class="row"><div class="grow"><b>${esc(desk.name)} · ${esc(n.name)}</b>
+      <div>${esc(j.deskFault.cause)}。${request ? '已停止重发，等你批准只读盘点。' : esc(jobState(j)[0])}</div></div>
+      ${request ? btn('takeover', '审核交接', 'primary compact', j.id) : btn('record','核对记录','button compact',j.id)}</div>`)
+  }
+  return rows.length ? `<aside class="desk-alert" role="alert">${rows.join('')}</aside>` : ''
+}
+
+function offerDeskReview(job, f, t, n, rev) {
+  const desk = taskDesk(f, t), fault = job.deskFault
+  if (!desk || fault.desk !== desk.id) return msg('联络员已变化，请重新核对')
+  form('新会话接手 · ' + n.name,
+    `<div class="box"><strong>${esc(desk.name)} 的交接申请 · ${esc(t.no)}</strong>
+      <p>${esc(n.name)}未通过模型内容安全检查。原请求没有重发。</p>
+      <div>已保存 ${fault.count} 条进度，其中 ${fault.files} 条为文件变更记录。记录不代表完成。</div></div>
+    <p>使用原工具和模型新开会话，仅只读核对已有成果、验证记录和未决项。不会带入原请求、历史对话或必读资料，也不会恢复派工。</p>
+    <small>${n.share ? '此成员跨任务共用会话，切换会影响其他任务。' : ''}旧会话保留。盘点后等待你另行明确工作范围。</small>
+    ${tick('confirmed','我已核对范围，仅批准新会话只读盘点',false)}`, '确认接手', (v) => {
+      if (!v.confirmed) return msg('请先核对盘点范围')
+      const j = records.find(x => x.id === job.id)
+      if (revision !== rev || !canTakeover(j) || j.status !== 'blocked' || j.sid !== job.sid ||
+          j.attempt !== job.attempt || j.deskFault?.desk !== desk.id || !j.deskFault.request)
+        return msg('申请已变化，请重新核对')
+      command('deskTakeover', { jobId: j.id, rev, sid: j.sid, status: j.status,
+        attempt: j.attempt, desk: desk.id, confirmed: true })
+    })
+}
+
 function savedProgress(job) {
   const points = job.checkpoints
   if (!points?.length) return ''

@@ -269,6 +269,12 @@ const pages = (n, t = flow().task) => n.runs[n.share ? '*' : t]
 const current = (n, t) => pages(n, t).at(-1)
 
 const isDesk = (n) => n.observeTeam === true && !n.lead && n.perm === '只读'
+function taskDesk(f, t) {
+  if (!t || f.liaison || f.studio) return
+  const team = membersOf(f, t), leads = team.filter(n => n.lead), desks = team.filter(isDesk)
+  if (leads.length === 1 && desks.length === 1 && desks[0].to.length === 1 && desks[0].to[0] === leads[0].id)
+    return desks[0]
+}
 const allows = (n, o) => n.teamId === o.teamId && n.id !== o.id &&
   (n.lead || (n.to.includes(o.id) && (!isDesk(n) || o.lead)))
 function seed() {
@@ -555,6 +561,7 @@ function canvas() {
  <header class="bar"><div class="grow"><div class="row"><h1 class="ellipsis">${esc(t.name)}</h1><span class="code">${esc(t.no)}</span>${ib('edittask', 'pen', '查看或编辑任务目标')}</div><div class="intro">${narrowTitle(t.goal)}</div></div>
  <div class="tools">${btn('runtime', icon('settings', 16) + '<span class="optxt">运行设置</span>', 'button', '', '运行设置')}<div class="divider widebar"></div>${btn('layout', icon('screen2', 17) + '<span>布局管理</span>', 'button')}${btn('tile', icon('tiles', 16) + (hw.screens.length > 1 ? '双屏平铺' : '一键平铺'), 'primary')}</div></header>
  <div class="body"><div class="middle"><section class="area">
+ ${deskNotices(flow(), t)}
  <div class="toolrow"><div class="row"><h3>协作画布</h3><span class="mut">${members.length} 名成员</span></div><div class="row gap6">
  ${btn('templates', icon('layers', 15) + '团队模板', 'button')}${btn('wire', icon('link', 15) + (editing ? '完成连线' : '编辑连线'), editing ? 'minor' : 'button')}${btn('newmember', icon('plus', 15) + '新建 AI', 'button')}</div></div>
  <div class="board"><svg class="wires"></svg>${members.map(card).join('')}${n ? '' : `<div class="welcome">${mark}<h2>先给工作流组个队</h2><p class="fine">工头负责协调，你可以随时和任意成员对话。</p><div class="row">${btn('starter', icon('people', 16) + '创建三人评审组', 'primary')}${btn('newmember', '自己添加', 'button')}</div><small>工头和正确性评委用 Codex，简化评委用 DeepSeek<br>默认只读，发送消息后才会调用模型。</small></div>`}</div>
@@ -765,6 +772,8 @@ function offerTakeover(jobId) {
   const names = [n.id, ...path].map((k) => person(k, f)?.name).join(' → ')
   const rev = revision
   const review = needsScopeReview(job)
+  if (job.status === 'blocked' && job.deskFault?.request)
+    return offerDeskReview(job, f, t, n, rev)
   form('新会话接手 · ' + n.name,
     `<div class="box"><strong>${esc(t.name)}</strong>
       <div class="remark">${esc(names)}</div>
@@ -799,7 +808,7 @@ function recoveryPanel(job, detail = false) {
     <strong>${label}</strong><div>${esc(job.retryReason)}</div>
     ${!detail && job.checkpoints?.length ? `<small>进度已保存 · ${stamp(job.checkpoints.at(-1))}</small>` : ''}
     <div class="row">${paused ? '请先继续工作流' : canTakeover(job) ? btn('takeover', '新会话接手', 'primary compact', job.id) : ''}
-    ${!paused && recovering(job) ? btn('retryNow', timed ? '立即重试' : '核对后重试', 'button compact', key) : ''}
+    ${!paused && recovering(job) && !job.deskFault?.request ? btn('retryNow', timed ? '立即重试' : '核对后重试', 'button compact', key) : ''}
     ${timed ? btn('cancelRetry', '取消重试', 'textlink compact', key) : ''}
     ${detail ? '' : btn('record', '详情', 'textlink compact', job.id)}</div></div>`
 }
@@ -989,6 +998,7 @@ function chat() {
  ${teamButton}${old ? btn('latest', '回到当前会话', 'textlink') : btn('handoff', icon('swap', 15) + '新会话接手', 'textlink', n.id)}</div>
  ${w.compare ? `<div class="msgband old">${icon('two', 17)} 新旧会话对照中 · ${old ? '旧会话只读' : '新会话可继续对话'} ${btn('finishCompare', '结束对照')}</div>` : !active ? `<div class="msgband">${icon('pin', 14)}${narrowTitle((w.follow ? '跟随已暂停，画布正在查看其他团队「' : '本窗已固定，画布正在查看「') + taskOf().name + '」')} ${f.key === store.work && t.teamId === taskOf(f).teamId ? btn('sync', '切到画布任务') : ''}</div>` : ''}
  ${paused ? `<div class="msgband flow-notice">${icon('pauseFlow', 15)}工作流已暂停 · ${working ? '本轮结束后暂不派工或汇总' : '空闲成员可只读单聊'}${btn('back', '主画布')}</div>` : ''}
+ ${!old && isDesk(n) ? deskNotices(f, t, n) : ''}
  ${internal ? recoveryPanel(activeJob) || waitingFor(activeJob, f.members) : ''}
  <div class="chat-scroll"><div class="chatlog"><div class="reading"><div class="time">${esc(t.no)}　·　${showTeam ? '含协作过程' : old ? '会话存档' : '本次讨论'}</div>${transcript(c, messages, showTeam)}</div></div></div>
  ${
@@ -2659,7 +2669,8 @@ function sync(event) {
       }
       if (packet.takeover) {
         if (view.startsWith('新会话接手') || $('.modal', overlay)?.dataset.record === packet.takeover) dismissModal()
-        if (home) msg('新会话已接手，原协作继续等待回传')
+        if (home) msg(records.find(j => j.id === packet.takeover)?.deskFault?.request
+          ? '新会话已接手，仅只读盘点，未恢复派工' : '新会话已接手，原协作继续等待回传')
       } else if (view !== 'none') {
         dismissModal()
         msg('另一窗口已修改配置，本窗已同步')
@@ -2724,10 +2735,18 @@ function sync(event) {
     case 'job': {
       const i = records.findIndex((j) => j.id === packet.job.id)
       const recoveryChanged = recovering(packet.job) || recovering(records[i]) || !!packet.job.replacedBy
+      const fault = packet.job.deskFault || records[i]?.deskFault
+      if (home && fault && store && packet.job.status === 'blocked' && records[i]?.status !== 'blocked') {
+        const f = flow(packet.job.flow), t = f && taskOf(f, packet.job.task)
+        const desk = t && taskDesk(f, t)
+        if (desk && desk.id === fault.desk)
+          msg(desk.name + ' · ' + f.name + ' · ' + t.no + ' · ' + fault.cause)
+      }
       if (i < 0) records.push(packet.job)
       else records[i] = packet.job
       if (recoveryChanged && $('.modal', overlay)?.dataset.record === packet.job.id) showRecord(packet.job.id)
       if (!home && store && resolve(id)?.r.sid !== packet.job.sid &&
+          !(fault && resolve(id)?.n.id === fault.desk && resolve(id)?.t.id === packet.job.task) &&
           !(recoveryChanged && lastJob(resolve(id)?.r || {})?.chain === packet.job.chain)) {
         countRounds()
         return

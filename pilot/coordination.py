@@ -30,6 +30,16 @@ def desk_peers(flow, task, node):
     return [m for m in flow['members'] if m.get('teamId') == task.get('teamId') and m['id'] != node['id']]
 
 
+def task_desk(flow, task):
+    """Resolve a single, explicitly connected desk. Never fall back to a lead."""
+    members = [m for m in flow['members'] if m.get('teamId') == task.get('teamId')]
+    desks = [m for m in members if is_desk(m)]
+    leads = [m['id'] for m in members if m['lead']]
+    if (len(desks) == len(leads) == 1 and desks[0]['to'] == leads
+            and not flow.get('liaison') and not flow.get('studio')):
+        return desks[0]
+
+
 def context(board, flow_id, task_id, node_id):
     flow = next(f for f in board['flows'] if f['key'] == flow_id)
     task = by_id(flow['tasks'], task_id)
