@@ -294,7 +294,7 @@ class Workflow:
                     choice = selection(settings, ctx[1], node)
                     job.update(requestedModel=choice['codexModel'], requestedEffort=choice['codexEffort'])
                 else:
-                    job['requestedModel'] = settings.get('model') or 'deepseek-v4-flash'
+                    job['requestedModel'] = node.get('deepseekModel') or settings.get('model') or 'deepseek-v4-flash'
             self.jobs[job['id']] = job
             self.update(job)
             self._check_restorable()
@@ -711,6 +711,8 @@ class Workflow:
                       on_codex_path=self._verified_codex)
         if run['tool'] == 'Codex':
             config.update(codexModel=job['requestedModel'], codexEffort=job['requestedEffort'])
+        elif job.get('requestedModel'):
+            config['model'] = job['requestedModel']
         sender = '用户确认的接手说明（原派工方为' + job['source'] + '）' if job.get('takeoverOf') else job['source']
         prompt = build_prompt((flow, task, node, run, filtered), cwd, sender,
                               job['text'], bool(permissions), docs, facing_user=facing_user,

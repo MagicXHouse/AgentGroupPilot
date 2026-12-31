@@ -78,7 +78,7 @@ function validChoice(parent, values) {
   return true
 }
 function readoutText(n, t, r, old) {
-  if (!canPickModel || r.tool !== 'Codex' || old) return sessionModel(r)
+  if (!canPickModel || r.tool !== 'Codex' || old) return sessionModel(r, n)
   const choice = taskChoice(n, t)
   const last = sessionJobs(r, t.id).findLast((j) => j.model)
   if (last && busy(last)) return modelName(last)

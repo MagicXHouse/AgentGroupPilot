@@ -153,6 +153,8 @@ class Handoff:
             tool = self.tool if new else old['tool']
             if tool == 'Codex':
                 config.update(selection(self.settings, task, node))
+            elif node.get('deepseekModel'):
+                config['model'] = node['deepseekModel']
             role = '接手方' if new else '移交方'
             data = dict(brief, 对方发言=message)
             if first:

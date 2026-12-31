@@ -160,6 +160,21 @@ class BridgeTests(unittest.TestCase):
         w.job_status(chain, dict(job,status='blocked'))
         self.assertEqual(len(self.out),1)
 
+    def test_deepseek_member_override_does_not_change_other_members(self):
+        self.pair()
+        b = self.engine.board
+        b['settings']['model'] = 'default'
+        lead, peer = b['flows'][0]['members'][:2]
+        lead['deepseekModel'] = 'deepseek-flash'
+        lead['runs']['*'][0]['tool'] = peer['runs']['a'][0]['tool'] = 'DeepSeek'
+        seen = []
+        self.engine.runner = lambda cfg,tool,*args: seen.append((tool,cfg['model'])) or '好的'
+        for message in ['你好', '市场猎手，你好']:
+            self.receive(message)
+            self.finish()
+        self.assertEqual(seen,[('DeepSeek','deepseek-flash'),('DeepSeek','default')])
+        self.assertEqual(b['settings']['model'],'default')
+
     def test_opt_in_status_context_never_wakes_peers_or_reads_another_task(self):
         self.pair()
         team = self.engine.board['flows'][0]

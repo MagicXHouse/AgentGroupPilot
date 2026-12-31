@@ -358,7 +358,7 @@ function modelName({ model, effort }) {
     (_, version, first, rest) => 'GPT-' + version + ' ' + first.toUpperCase() + rest).replace(/^gpt-/i, 'GPT-')
   return effort ? name + ' · ' + effort : name
 }
-function sessionModel(r) {
+function sessionModel(r, n) {
   const job = sessionJobs(r)
     .reverse()
     .find((j) => j.provider || j.model)
@@ -370,7 +370,7 @@ function sessionModel(r) {
     return account.pending || busy(job) ? '正在确认模型' : '模型未记录'
   }
   const settings = store.settings
-  if (r.tool === 'DeepSeek') return '预设 ' + (settings.model || 'deepseek-v4-flash')
+  if (r.tool === 'DeepSeek') return '预设 ' + (n?.deepseekModel || settings.model || 'deepseek-v4-flash')
   if (settings.codexModel) return '预设 ' + modelName({ model: settings.codexModel })
   return account.model ? '默认 ' + modelName(account) : '跟随本机设置'
 }
@@ -1515,6 +1515,7 @@ function configure(n = null) {
     `<div class="two">${field('成员名称', 'name', n?.name || '', 0, '例如 性能评委')}${select(n ? '新任务默认工具' : '运行工具', 'tool', n?.tool || tool, ['Codex', 'DeepSeek'])}</div>
  ${n ? `<div class="row fine">当前会话使用 ${tool}${btn('handoff', '换工具并交接', 'textlink', n.id)}</div>` : ''}
  ${canPickModel ? modelFields('运行设置', n) : ''}
+ <div id="deepseek-fields">${field('DeepSeek 模型', 'deepseekModel', n?.deepseekModel || '', 0, '留空跟随运行设置，如 deepseek-flash')}</div>
  ${tick('observeTeam', '只读工头可查看本任务成员状态和最近答复摘要（随提问发给模型）', !!n?.observeTeam)}
  ${canPickModel && n && tool === 'Codex' && taskOf(f).codexByMember?.[n.id]
     ? '<small>本任务有单独的模型设置。可点成员详情中的模型名修改，或改回「跟随成员」。</small>' : ''}
@@ -1568,6 +1569,7 @@ function configure(n = null) {
       const rec = {
         name: v.name,
         tool: v.tool,
+        deepseekModel: v.deepseekModel?.trim() || '',
         observeTeam: !!v.observeTeam,
         ...(canPickModel ? { codexModel: v.codexModel, codexEffort: v.codexEffort } : {}),
         lead: v.role === '工头',
@@ -1632,7 +1634,10 @@ function configure(n = null) {
   permission.onchange()
   if (canPickModel) {
     const toolSelect = $('[name=tool]', overlay)
-    toolSelect.onchange = () => { $('#model-fields', overlay).hidden = toolSelect.value !== 'Codex' }
+    toolSelect.onchange = () => {
+      $('#model-fields', overlay).hidden = toolSelect.value !== 'Codex'
+      $('#deepseek-fields', overlay).hidden = toolSelect.value !== 'DeepSeek'
+    }
     toolSelect.onchange()
   }
   const input = $('#docs')
