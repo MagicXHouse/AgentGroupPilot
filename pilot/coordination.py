@@ -117,7 +117,8 @@ def materials(cwd, names):
     return docs
 
 
-def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True):
+def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True, discussion=None,
+                 mobile=False, decision=None):
     flow, task, node, run, peers = ctx
     intro = {
         '工作流': flow['name'], '工作流目标': flow['goal'],
@@ -126,6 +127,17 @@ def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True):
         '工作定位': node['job'], '工作目录': str(cwd), '权限': node['perm'],
         '交接摘要': run.get('note', ''), '必读资料': materials(cwd, node['docs']) if docs is None else docs,
     }
+    if discussion:
+        intro['权限'] = '只读'
+        intro['仍待决定的问题'] = discussion['answer']
+        instructions = (
+            '你正在企业微信里和用户直接聊天。用户在追问同一件事，原问题仍待决定。'
+            '先用一句大白话回答用户刚问的内容。一般用一到三句，用户要细节时再展开。'
+            '只根据现有对话和所附资料解释，信息不足就说清楚。不要复述整篇报告、文件清单或审批流程。'
+            '本轮只讨论，不构成批准、拒绝或新的工作指令。不要调用工具、修改文件、派工或执行方案。'
+            '不要重复发起审批或输出控制标记。若用户在表达决定，提醒他单独发「拍板 具体意见」。'
+            '如有多项待决定，用「待审批」选一项。')
+        return '\n\n'.join([instructions, json.dumps(intro, ensure_ascii=False), '用户刚才说\n' + text])
     instructions = (
         '你在 AgentGroupPilot 中协作。按当前任务和工作定位行事，严格遵守本轮权限。'
         '单独指定的必读文件已附在消息中。'
@@ -137,6 +149,11 @@ def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True):
             '不要访问无关的私人资料或凭据，不要提升系统权限。删除或覆盖重要数据前先请用户确认。')
     else:
         instructions += '\n严格遵守工作目录范围。'
+    if decision:
+        intro['本次回应的原问题'] = decision['answer']
+        instructions += (
+            '\n用户这次明确回应的是所附原问题。只按本轮用户原话理解范围。'
+            '先前聊天、问题中的建议和追问均不构成授权。范围不清时先问，不能默认同意。')
     if any('folder' in item for item in intro['必读资料']):
         instructions += (
             '\n必读资料中的 folder 是用户指定的只读参考目录，可能位于工作目录之外。'
@@ -157,6 +174,10 @@ def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True):
     if source == '协作回传':
         instructions += '\n以下是同事的独立反馈，请结合本次任务和原问题汇总，标明分歧和需要人做的决定。'
     if facing_user:
+        if mobile:
+            instructions += (
+                '\n对方在手机上和你聊天。先说结论，简单问题用一到三句大白话回答。'
+                '需要用户决定时，说清要做什么、成本和边界，把问题放在前面。用户要完整报告时再展开。')
         instructions += (
             '\n只有确实需要用户回答问题、补充信息、选择方案或确认后才能继续时，'
             f'在给用户的最终答复末尾另起一行写 {REPLY_MARKER}。'
