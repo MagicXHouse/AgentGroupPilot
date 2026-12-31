@@ -9,7 +9,7 @@ import time
 
 from . import foreman, liaison, wecom_media, wecom_text, wecom_wire
 from .coordination import context, materials, workspace
-from .wecom_reports import report
+from .wecom_reports import alarm_text, report
 from .studio import HELP, Studio
 
 
@@ -81,7 +81,8 @@ class WeCom:
                     liaison=bool(cfg.get('liaison')),
                     studio=(cfg.get('studio') or {}).get('flow'),
                     paired=bool(cfg.get('owner')), grouped=bool(cfg.get('group')),
-                    notify=cfg.get('notify', False), enabled=cfg.get('enabled', False),
+                    notify=cfg.get('notify', False), alerts=cfg.get('alerts', False),
+                    enabled=cfg.get('enabled', False),
                     code=self.code if time.monotonic() < self.expires else '',
                     remaining=max(0, int(self.expires - time.monotonic())) if self.code else 0)
 
@@ -145,7 +146,8 @@ class WeCom:
                     raise ValueError('请核对机器人信息，已有连接需先解除')
                 self.save(dict(flow=f['key'], task=t['id'], members=sorted(m['id'] for m in members),
                                **({'liaison':pin} if pin else {}),
-                               bot=bot, secret=secret, enabled=True, notify=request.get('notify') is True))
+                               bot=bot, secret=secret, enabled=True, notify=request.get('notify') is True,
+                               alerts=request.get('alerts') is True))
                 self.open()
             elif action == 'clear':
                 self.save({})
@@ -165,6 +167,10 @@ class WeCom:
                 self.pair_code()
             elif action == 'notify':
                 self.save(dict(cfg, notify=request.get('notify') is True))
+            elif action == 'alerts':
+                self.save(dict(cfg, alerts=request.get('alerts') is True))
+            elif action == 'testAlert':
+                self.test_alert()
             elif action == 'ungroup':
                 self.save(dict(cfg, group=None))
                 if cfg['enabled']:
@@ -189,6 +195,51 @@ class WeCom:
         if sorted(m['id'] for m in members) != cfg['members']:
             raise ValueError('团队成员已改变，请在主画布重新绑定')
         return f, task, members
+
+    def test_alert(self):
+        cfg = self.config
+        if not (cfg.get('enabled') and cfg.get('owner') and cfg.get('alerts') and self.link):
+            raise ValueError('请先配对机器人、连接企微并开启异常报警。')
+        f, t, members = self.bound_team()
+        lead = next(m for m in members if m['lead'])
+        self.link.post((cfg['owner'], False), alarm_text(f, t, lead, {}, demo=True))
+
+    def job_status(self, chain, job):
+        """Local status callback under Engine.lock. Never invoke an agent here."""
+        cfg, link = self.config, self.link
+        # Pin even an unpaired start so a later binding cannot inherit old work.
+        if not hasattr(chain, 'alarm_target'):
+            chain.alarm_target = (link, cfg.get('owner'))
+            chain.alarms = {}
+        if (not link or not cfg.get('enabled') or not cfg.get('alerts') or not cfg.get('owner')
+                or chain.alarm_target != (link, cfg['owner']) or chain.stop.is_set()
+                or (chain.remote and chain.remote[0] is not link)):
+            return
+        status = job['status']
+        previous = chain.alarms.get(job['node'])
+        if status in ('retrying', 'blocked', 'failed'):
+            if status == previous or job.get('retryReason') == '已取消自动重试':
+                return
+        elif status != 'done' or previous not in ('retrying','blocked'):
+            return
+        try:
+            studio = (cfg.get('studio') or {}).get('flow') == job['flow']
+            f, task, members = self.bound_team(studio)
+            if f['key'] != job['flow']:
+                return
+            pin = cfg.get('liaison')
+            if pin and job['task'] == pin['production']:
+                task, members = liaison.bound(f)
+            if task['id'] != job['task']:
+                return
+            member = next(m for m in members if m['id'] == job['node'])
+            if context(self.engine.board, f['key'], task['id'], member['id'])[3]['sid'] != job['sid']:
+                return
+        except (ValueError, KeyError, StopIteration, TypeError):
+            return
+        text = alarm_text(f, task, member, job)
+        if link.post((cfg['owner'], False), text) is not False:
+            chain.alarms[job['node']] = status
 
     def accept_once(self, msgid):
         # Persist before dispatch. A replay must never trigger another paid turn.
@@ -541,6 +592,11 @@ class WeCom:
                     self.previews.pop(0)
 
     def dispatch(self, dest, text):
+        if text in ('测试报警', '报警测试', '测试告警'):
+            if dest != (self.config.get('owner'), False):
+                return '请私聊机器人测试报警。'
+            self.test_alert()
+            return None
         if self.config.get('liaison'):
             return self._liaison(dest, text)
         prefix = re.match(r'^制片(?:[\s，,:：]+|$)', text)
@@ -561,6 +617,7 @@ class WeCom:
             return (title + '\n成员：' + '、'.join(names.values()) +
                     '\n私聊查询（不调用模型）：团队看板、进度 成员名、工作日志、今日战报、查看余额、待审批。'
                     '\n发送「进度」看当前协作，发送「停止协作」停止本任务。'
+                    '\n私聊发「测试报警」可检查独立异常通知，不调用模型。'
                     '\n私聊直接问工头，等你决定时也可以接着问。点名请发「成员名，问题」。'
                     '\n工头只有一项等你决定时，发「拍板 你的意见」。多项请发「待审批」后按编号回复。'
                     + ('\n私聊发「制片 帮助」联系总导演。' if self.config.get('studio') and not dest[1] else ''))
@@ -738,6 +795,8 @@ class WeCom:
             dest = (cfg['owner'], False)
         name = chain.get(first['node'])[2]['name']
         if last['status'] != 'done' or last['answer'].startswith('```agp'):
+            if not dest[1] and getattr(chain, 'alarms', {}).get(last['node']) == 'failed':
+                return
             reason = '已停止' if last['status'] == 'stopped' else '未完成，请在电脑查看详情'
             link.post(dest, f'【{name}】{reason}。')
             return

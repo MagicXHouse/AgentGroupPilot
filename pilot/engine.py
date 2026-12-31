@@ -110,6 +110,15 @@ class Engine:
             job.update(changes)
             self._save(job)
             self.emit(dict(kind='job', job=job.copy()))
+            # Observe committed transitions, not streamed tokens. A notification
+            # failure must never re-run a model or turn successful work into failure.
+            if not changes or 'status' in changes:
+                chain = self.active.get(job.get('chain'))
+                if chain:
+                    try:
+                        self.wecom.job_status(chain, job)
+                    except Exception:
+                        self.wecom.state, self.wecom.detail = 'warning', '异常通知未能入队，请在电脑核对任务。'
 
     def handle(self, request):
         source, cmd = request['window'], request['cmd']

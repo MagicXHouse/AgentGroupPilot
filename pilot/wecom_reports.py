@@ -13,6 +13,35 @@ STATES = {'running': '工作中', 'waiting': '等回传', 'stopping': '停止中
 COMMANDS = ('团队看板', '进度', '工作日志', '今日战报')
 
 
+def alarm_text(flow, task, member, job, *, demo=False):
+    """Allowlist the outgoing fields. Provider errors and prompts are private."""
+    def label(value):
+        return re.sub(r'[^\w\u3400-\u9fff· -]', '', str(value))[:32] or '未命名'
+
+    title = '报警演练' if demo else ('已恢复' if job['status'] == 'done' else '任务异常')
+    head = f"【{title}】{label(flow['name'])} · {label(task['no'])} · {label(member['name'])}"
+    if demo:
+        return head + '\n模拟模型服务不可用。企微报警通道正常，本次没有调用模型或改变任务。'
+    if job['status'] == 'done':
+        return head + '\n刚才卡住的这一步已完成，其他成员的进度请看团队看板。'
+    reason = job.get('retryReason', '')
+    causes = (
+        ('内容安全', '模型安全检查拦截，请人工核对任务范围'),
+        ('登录状态', '请核对登录状态和访问权限'),
+        ('可能已执行写入', '可能已执行写入，请先核对原会话和工作目录'),
+        ('额度不足', '模型额度不足'),
+        ('暂时限流', '服务暂时限流'),
+        ('网络或运行服务', '网络或模型服务暂时不可用'),
+        ('沙箱', '请检查运行环境'),
+        ('配置和工作资料', '请核对模型配置和工作资料'),
+        ('已达自动重试', '已达自动重试上限'),
+    )
+    why = next((msg for key, msg in causes if key in reason), '本轮未完成，请在电脑查看详情')
+    state = {'retrying':'正在等待重试', 'blocked':'协作正在等你处理', 'failed':'本轮已结束'}[job['status']]
+    progress = '，电脑端有进度记录' if job.get('checkpoints') else ''
+    return f"{head}\n{why}。{state}{progress}。"
+
+
 def _short(text, limit):
     # Keep control blocks and multiline formatting out of WeCom markdown.
     plain = ' '.join(text.split('```', 1)[0].split()).strip(' #>*')

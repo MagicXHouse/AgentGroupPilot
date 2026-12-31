@@ -154,6 +154,7 @@ class Connection:
             self.outbox.put_nowait((time.monotonic(), messages))
         except queue.Full:
             self.status(self, 'warning', '消息队列已满，部分回复请在电脑查看')
+            return False
 
     def post_media(self, destination, kind, filename, data, allowed):
         """Called by the preview worker, never from the socket loop or with Engine.lock held."""

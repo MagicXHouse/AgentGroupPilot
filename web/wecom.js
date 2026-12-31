@@ -50,6 +50,7 @@ function wecomDialog() {
       <label class="field">Bot ID<input name="bot" autocomplete="off" maxlength="256" placeholder="专用机器人的 Bot ID"></label>
       <label class="field">Secret<input name="secret" type="password" maxlength="1024" autocomplete="new-password" placeholder="长连接专用密钥"></label>
       ${tick('notify', '将本任务电脑端的待回复问题私发给我', true)}
+      ${tick('alerts', '私聊通知任务异常与恢复（不调用模型）', true)}
       <small>凭据由当前 Windows 账户加密保存在本机。配对人可使用上述成员的目录权限和模型额度。不要复用已连接其他服务的机器人。</small>`,
       close + (valid ? control('connect', '连接并配对', 'primary') : ''), 'wecom-dialog')
     return
@@ -86,6 +87,11 @@ function wecomDialog() {
       <div class="fine">私聊直接问工头，有待决定的问题也能接着问。只有一项等你决定时发「拍板 你的意见」，多项发「待审批」选一项。</div>
       <div class="fine">单独提问发「成员名，问题」。支持「帮助」「进度」「查看余额」「停止协作」。</div>
       <div class="spread"><span>电脑端待回复私聊推送</span>${control('notify', w.notify ? '关闭推送' : '开启推送', 'textlink')}</div>`
+  if (w.paired)
+    content += `<div class="box"><div class="spread"><strong>异常报警 · 仅配对人私聊</strong>
+      ${control('alerts', w.alerts ? '关闭报警' : '开启报警', 'textlink')}</div>
+      <small>仅限绑定团队。等待重试、卡住、失败和恢复时发送，不调用模型，不附原始报错或对话。</small>
+      ${w.alerts && online ? control('testAlert', '测试报警') : ''}</div>`
   content += '<small>保持电脑开机、联网并打开主画布。暂停连接不会停止已经派出的任务。</small>'
   const toggle = !w.flow ? '' : !w.enabled || w.state === 'error'
     ? control('resume', '重新连接', 'primary') : control('pause', '暂停连接')
@@ -99,12 +105,12 @@ function wecomAction(action) {
     return
   }
   if (action === 'connect') {
-    const { bot, secret, notify } = readInputs()
+    const { bot, secret, notify, alerts } = readInputs()
     if (!bot || !secret) return msg('请填写 Bot ID 和 Secret')
     $('[name=secret]', overlay).value = ''
-    command('wecom', { action, flow: flow().key, task: flow().task, bot, secret, notify })
+    command('wecom', { action, flow: flow().key, task: flow().task, bot, secret, notify, alerts })
     return
   }
   if (action === 'clear') dismissModal()
-  command('wecom', { action, notify: !wecom.notify })
+  command('wecom', { action, notify: !wecom.notify, alerts: !wecom.alerts })
 }
