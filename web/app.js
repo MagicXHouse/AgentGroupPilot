@@ -71,6 +71,9 @@ let store = null,
   turnBudget,
   runtimeHealth = null,
   flowModes = null,
+  canGrantGlobal = false,
+  canSwitchAccess = false,
+  dshRoots = {},
   canBookmark = false,
   refreshTimer
 const jobStates = {
@@ -267,13 +270,14 @@ function msg(s) {
   clearTimeout(nTimer)
   nTimer = setTimeout(() => (notice.textContent = ''), 2300)
 }
-function persist() {
+function persist(grantGlobal, accessChange) {
   seed()
   countRounds()
-  command('save', { board: store, rev: revision++ })
+  command('save', { board: store, rev: revision++, ...(grantGlobal ? { grantGlobal } : {}),
+    ...(accessChange ? { accessChange } : {}) })
 }
-function save() {
-  persist()
+function save(grantGlobal, accessChange) {
+  persist(grantGlobal, accessChange)
   render()
 }
 const screenName = (i) => (i === 0 ? '主屏' : '显示器 ' + (i + 1))
@@ -423,9 +427,12 @@ function rail() {
    )
    .join('')}</div></div></aside>`
 }
+const globalAccess = '全局读写'
+const accessBadge = (n) => n.perm === globalAccess ? '<span class="global-badge">全局读写</span>' : ''
 function card(n) {
   const r = current(n)
   return `<div class="block ${selected() === n ? 'sel' : ''} ${connect === n.id ? 'source' : ''}" data-node="${n.id}" data-act="select" data-k="${n.id}" title="单击查看节点，双击打开独立窗口">
+ ${accessBadge(n)}
  <div class="btop">${av(n)}<div class="grow"><h3 class="ellipsis">${esc(n.name)}</h3><small>${r.tool}</small></div>${ib(editing ? 'config' : 'launch', editing ? 'settings' : 'pop', editing ? '节点设置' : '在独立窗口打开', n.id)}</div>
  <div class="bfoot spread">${statusTag(n)}<small>${r.rounds} 轮</small></div>
  ${editing ? btn('select', icon('plus', 12), 'pinlink', n.id, '拖至其他成员以设置权限') : ''}</div>`
@@ -458,7 +465,7 @@ function inspector(n) {
  <div class="rule"></div>
  <div><div class="sectiontitle"><strong>允许主动联系</strong><span class="mut">${n.lead ? '全部成员' : people.length + ' 位成员'}</span></div>
  <div class="people">${people.map((p) => btn('select', `<span style="color:${colors(p)[0]}">${icon(colors(p)[3], 13)}</span>${esc(p.name)}`, 'circlelink', p.id)).join('') || '<small>仅可回复已有请求</small>'}</div></div>
- <div><div class="sectiontitle"><strong>工作资料</strong>${btn('config', '编辑', 'textlink', n.id)}</div><div class="row fine" style="gap:7px">${icon('folder', 15)}${narrowTitle(n.folder || '未指定目录', 'grow')}<span class="tag">${esc(n.perm)}</span></div>
+ <div><div class="sectiontitle"><strong>工作资料</strong>${btn('config', '编辑', 'textlink', n.id)}</div><div class="row fine" style="gap:7px">${icon('folder', 15)}${narrowTitle(n.folder || '独立启动目录', 'grow')}${accessBadge(n) || `<span class="tag">${esc(n.perm)}</span>`}</div>
  <div class="row fine" style="gap:7px;margin-top:9px">${icon('note', 15)}${docSummary(n.docs)}</div></div>
  </aside>`
 }
@@ -863,7 +870,7 @@ function chat() {
       (old ? '只读' : w.follow ? '跟随画布' : '固定'),
   })
   root.innerHTML = `<section class="chat">
- <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2><span class="${waiting ? '' : 'optional'}">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(n, t, r, old)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
+ <header class="chatbar">${av(n, 'lg')}<div class="grow"><div class="row"><h2 class="ellipsis">${esc(n.name)}</h2>${old || paused ? '' : accessBadge(n)}<span class="${waiting ? '' : 'optional'}">${old ? '<span class="tag">只读</span>' : statusTag(n, f, t.id)}</span></div><div class="mut ellipsis">${modelReadout(n, t, r, old)}<span class="optional"> · ${r.tool} · ${n.share ? '跨任务共用' : '每个任务独立'} · ${esc(f.name)}</span></div></div>
  <div class="tools">${btn('pin', icon(old ? 'lock' : w.follow ? 'follow' : 'pin', 15) + (old ? '已归档' : w.follow ? '跟随画布' : '固定当前') + icon('down', 12), 'minor', id)}
  <span class="divider"></span>${btn('move', icon('screen', 16) + '屏 ' + ((location?.screen ?? 0) + 1), 'ghost pos', id, '移至其他显示器')}${ib('back', 'graph', '定位主画布') + ib('context', 'settings', '节点资料与会话设置', n.id)}</div></header>
  <div class="context">${btn('topics', icon('task', 15) + narrowTitle(t.name, 'grow') + icon('down', 13), 'ghost', n.id, '切换该窗口的任务')}<span class="divider optional"></span>${btn('history', icon('time', 15) + '会话 ' + num(r.num) + icon('down', 12), 'ghost', n.id, '查看或切换会话')}<span class="mut optional">${rounds} 轮</span><div class="grow"></div>
@@ -1351,6 +1358,47 @@ function updateDocuments() {
   delete input.dataset.check
   $('[data-act=confirm]', overlay).disabled = false
 }
+// An already running older host still requires a fresh session for full access.
+function switchGlobalAccess(member, perm, task) {
+  if ((member.perm === globalAccess) === (perm === globalAccess)) return
+  newAccessSessions(member, task)
+}
+function newAccessSessions(member, task, only = null) {
+  for (const [scope, runs] of Object.entries(member.runs)) {
+    const r = runs.at(-1)
+    if (!r || (!r.note && !r.verified && !lastJob(r))) continue
+    if (only && !only.includes(r.sid)) continue
+    runs.push({ sid: uid(), num: runs.length + 1, tool: r.tool, rounds: 0, note: '',
+      origin: scope === '*' ? task : scope })
+  }
+}
+function accessPlan(member, folder, perm) {
+  if (!canSwitchAccess || !member || (member.folder === folder && member.perm === perm)) return null
+  const used = Object.values(member.runs).map((list) => list.at(-1))
+    .filter((r) => r && (r.note || r.verified || lastJob(r)))
+  const pathKey = (path) => (path || '').replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase()
+  const fresh = used.filter((r) => perm === '允许写入' && r.tool === 'DeepSeek' &&
+    (r.verified || records.some((j) => j.sid === r.sid && j.provider)) &&
+    pathKey(dshRoots[r.sid] ?? member.folder) !== pathKey(folder)).map((r) => r.sid)
+  return { count: used.length, fresh, mustStart: fresh.length > 0 && fresh.length === used.length }
+}
+function updateAccessChoice(member) {
+  if (!canSwitchAccess || !member) return
+  const plan = accessPlan(member, $('[name=folder]', overlay).value.trim(), $('[name=perm]', overlay).value)
+  const box = $('#access-choice', overlay)
+  box.hidden = !plan?.count
+  $('[data-act=confirm]', overlay).textContent = plan?.count ? '确认更改并保存' : '保存配置'
+  if (!plan?.count) return
+  const mode = $('[name=accessMode]', box)
+  mode.options[0].textContent = plan.fresh.length ? '保留支持切换的会话' : '保留原会话与上下文'
+  if (plan.mustStart) mode.value = 'fresh'
+  else if (mode.disabled) mode.value = 'keep'
+  mode.disabled = plan.mustStart
+  $('small', box).textContent = `影响该成员的 ${plan.count} 个已用会话。` +
+    (plan.fresh.length ? `其中 ${plan.fresh.length} 个 DeepSeek 会话的写入范围绑定原目录，将新建空白会话。` : '') +
+    (mode.value === 'keep' ? '保留的会话会沿用历史上下文。下次调用按新配置执行，包括同事派工。' :
+      '保留旧记录，新会话不带入历史。固定窗口可点「回到当前会话」。')
+}
 function configure(n = null) {
   const f = flow(),
     members = membersOf(f),
@@ -1369,8 +1417,19 @@ function configure(n = null) {
    <div class="spread"><label for="role-text">工作定位</label>${btn('expandRole', icon('fit', 14) + '展开编辑', 'textlink compact')}</div>
    <textarea id="role-text" name="job" rows="6" maxlength="24000" placeholder="职责、交付内容和停止条件">${esc(n?.job)}</textarea>
  </div>
- <div class="two">${field('工作目录', 'folder', n?.folder ?? '', 0, '留空使用独立空目录')}${select('目录权限', 'perm', n?.perm || '只读', ['只读', '允许写入'])}</div>
- <div class="row">${btn('directory', icon('folder', 14) + '选择目录', 'button compact')}<small>使用工具自身的权限模式。更换目录或权限后需开新会话。</small></div>
+ <div class="two">${field('工作目录', 'folder', n?.folder ?? '', 0, '留空使用独立空目录')}${select('访问权限', 'perm', n?.perm || '只读', canGrantGlobal ? ['只读', '允许写入', globalAccess] : ['只读', '允许写入'])}</div>
+ <div class="row">${btn('directory', icon('folder', 14) + '选择目录', 'button compact')}<small id="access-hint"></small></div>
+ <div id="global-warning" hidden>
+   <strong>全局读写 · 当前 Windows 用户权限</strong>
+   <div>此成员可在所有任务中跨盘读写、删除文件、执行命令和联网。同事派工也会使用此权限，操作可能不会逐次询问。</div>
+   ${n?.perm === globalAccess ? '' : tick('confirmGlobal', '我信任此成员，允许全局读写', false)}
+ </div>
+ <small id="access-switch" hidden>切换全局读写会为此成员用过的会话新建空白会话。旧记录保留，固定窗口仍显示旧会话。</small>
+ <div id="access-choice" class="box" hidden>
+   <label class="field">目录或权限变更后<select name="accessMode">
+    <option value="keep">保留原会话与上下文</option><option value="fresh">新建空白会话</option>
+   </select></label><small></small>
+ </div>
  <div class="field">
   <div class="spread doc-actions"><label for="docs">必读资料 <small id="docs-count"></small></label>
    <div class="row gap4">${btn('editDocs', '编辑路径', 'textlink compact')}${btn('clearDocs', '清空', 'ghost compact')}${btn('documents', icon('note', 14) + '选择文件', 'button compact')}${btn('documentFolders', icon('folder', 14) + '选择文件夹', 'minor compact')}</div>
@@ -1391,6 +1450,11 @@ function configure(n = null) {
     n ? '保存配置' : '创建成员',
     (v) => {
       if (!v.name || !v.job) return msg('请填写名称和工作定位')
+      const granting = v.perm === globalAccess && n?.perm !== globalAccess
+      if (granting && (!canGrantGlobal || !v.confirmGlobal)) {
+        $('[name=confirmGlobal]', overlay)?.focus()
+        return msg('请先确认允许此成员全局读写')
+      }
       if (canPickModel && v.tool === 'Codex' && !validChoice(nodeDefaults(), v)) return
       const team = flow(f.key)
       const peers = membersOf(team)
@@ -1407,9 +1471,23 @@ function configure(n = null) {
         docs: v.docs,
         to: peers.filter((x) => v[x.id]).map((x) => x.id),
       }
+      let accessChange
       if (n) {
-        Object.assign(person(n.id, team), rec)
-        for (const run of Object.values(n.runs).flat()) if (!lastJob(run) && !run.note) run.tool = v.tool
+        const member = person(n.id, team)
+        const plan = accessPlan(member, v.folder, v.perm)
+        if (plan) {
+          if (records.some((j) => j.flow === team.key && busy(j) && taskOf(team, j.task)?.teamId === member.teamId) ||
+              handoffs?.some((h) => h.flow === team.key && taskOf(team, h.task)?.teamId === member.teamId))
+            return msg('团队还在协作或交接，请等本轮结束后再保存')
+          if (plan.mustStart && v.accessMode !== 'fresh') return msg('请核对 DeepSeek 工作目录，再确认新建会话')
+          accessChange = { node: member.id, mode: v.accessMode, confirmed: true }
+        }
+        for (const run of Object.values(member.runs).flat()) {
+          if (!lastJob(run) && !run.note && !run.verified) run.tool = v.tool
+        }
+        if (plan) newAccessSessions(member, team.task, v.accessMode === 'fresh' ? null : plan.fresh)
+        else if (!canSwitchAccess) switchGlobalAccess(member, v.perm, team.task)
+        Object.assign(member, rec)
       } else {
         const next = {
           ...rec,
@@ -1428,10 +1506,23 @@ function configure(n = null) {
       editing = false
       connect = ''
       dismissModal()
-      save()
+      save(granting ? nodeId : undefined, accessChange)
     },
   )
   $('.modal', overlay).classList.add('node-config')
+  const permission = $('[name=perm]', overlay)
+  permission.onchange = () => {
+    const full = permission.value === globalAccess
+    $('#global-warning', overlay).hidden = !full
+    $('#access-hint', overlay).textContent = full
+      ? '工作目录仅作启动位置，留空也能跨盘访问。'
+      : canSwitchAccess ? '下次调用核验工作目录和权限。必读资料可单独调整。' : '使用工具自身的权限模式。更换目录或权限后需开新会话。'
+    $('#access-switch', overlay).hidden = canSwitchAccess || !n || full === (n.perm === globalAccess)
+    updateAccessChoice(n)
+    const confirm = $('[name=confirmGlobal]', overlay)
+    if (confirm) confirm.checked = false
+  }
+  permission.onchange()
   if (canPickModel) {
     const toolSelect = $('[name=tool]', overlay)
     toolSelect.onchange = () => { $('#model-fields', overlay).hidden = toolSelect.value !== 'Codex' }
@@ -1444,7 +1535,11 @@ function configure(n = null) {
     input.dataset.edit = 'true'
     updateDocuments()
   }
-  $('[name=folder]').oninput = updateDocuments
+  $('[name=accessMode]', overlay).onchange = () => updateAccessChoice(n)
+  $('[name=folder]').oninput = () => {
+    updateAccessChoice(n)
+    updateDocuments()
+  }
   updateDocuments()
   const role = $('[name=role]')
   function change() {
@@ -2282,6 +2377,9 @@ function sync(event) {
       showAccount()
       return
     case 'hello':
+      canGrantGlobal = !!packet.globalAccess
+      canSwitchAccess = !!packet.accessSwitch
+      dshRoots = packet.dshRoots || {}
       canPickModel = !!packet.modelPicker
       flowModes = packet.flowModes || null
       handoffs = packet.handoffs || null
@@ -2333,6 +2431,7 @@ function sync(event) {
       }
       break
     case 'board':
+      if (packet.dshRoots && packet.rev >= revision) dshRoots = packet.dshRoots
       if (packet.rev <= revision && store) return
       if (packet.codexRepaired && store && packet.rev === revision + 1) {
         // A background repair must not dismiss a dialog or overwrite a draft.
@@ -2360,7 +2459,7 @@ function sync(event) {
     case 'folder':
       if ($('[name=folder]')) {
         $('[name=folder]').value = packet.path
-        updateDocuments()
+        $('[name=folder]').oninput()
       }
       return
     case 'docTypes': {

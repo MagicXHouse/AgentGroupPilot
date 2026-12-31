@@ -59,6 +59,60 @@ class PilotTests(unittest.TestCase):
         self.assertFalse(self.engine.busy)
         return list(self.engine.jobs.values())
 
+    def test_only_confirmed_member_receives_global_access_even_when_delegated(self):
+        proposed = deepcopy(self.engine.board)
+        _, one, two = proposed['flows'][0]['members']
+        one['perm'] = two['perm'] = '全局读写'
+        request = dict(cmd='save', window='main', board=proposed, rev=1, grantGlobal='one')
+        self.engine.handle(request)
+        self.assertEqual(self.events[-1]['kind'], 'reset')
+        two['perm'] = '允许写入'
+        for override in (dict(window='w'), dict(grantGlobal=None), dict(grantGlobal='two')):
+            self.engine.handle(dict(request, **override))
+            self.assertEqual(self.events[-1]['kind'], 'reset')
+            self.assertEqual(self.engine.rev, 1)
+        self.engine.handle(request)
+        self.assertEqual(self.engine.rev, 2)
+        self.engine.handle(dict(cmd='save', window='w', board=deepcopy(proposed), rev=2))
+        self.assertEqual(self.engine.rev, 3)  # unrelated window saves do not need a new grant
+        self.engine.runner = Mock(wraps=self.run_cli)
+        self.ask(targets=['one', 'two'])
+        jobs = self.finish()
+        self.assertTrue(all(j['status'] == 'done' for j in jobs))
+        turns = {c.args[2].name: c.args for c in self.engine.runner.call_args_list}
+        self.assertEqual({n: (args[3], args[0]['global_access']) for n, args in turns.items()},
+                         {'boss': (False, False), 'one': (True, True), 'two': (True, False)})
+        self.assertIn('跨目录读写', turns['one'][5])
+        self.assertNotIn('跨目录读写', turns['two'][5])
+
+    def test_global_access_cannot_upgrade_old_session_or_replay_uncertain_write(self):
+        self.ask()
+        self.finish()
+        proposed = deepcopy(self.engine.board)
+        lead = proposed['flows'][0]['members'][0]
+        lead['perm'] = '全局读写'
+        self.engine.handle(dict(cmd='save', window='main', rev=1, board=proposed, grantGlobal='boss'))
+        self.ask()
+        self.assertIn('权限已变', self.finish()[-1]['error'])
+        self.assertEqual(len(self.calls), 1)
+        new = deepcopy(proposed)
+        new['flows'][0]['members'][0]['runs']['*'].append(dict(sid='fresh', tool='Codex'))
+        self.engine.handle(dict(cmd='save', window='main', rev=2, board=new))
+        self.engine.runner = Mock(wraps=self.run_cli)
+        self.engine.handle(dict(cmd='pauseFlow', flow='f', window='main'))
+        self.ask(auto=False, chatOnly=True)
+        self.finish()
+        args = self.engine.runner.call_args.args
+        self.assertFalse(args[3] or args[0]['global_access'])
+        self.assertNotIn('全局读写', args[5])
+        self.engine.handle(dict(cmd='resumeFlow', flow='f', window='main'))
+        self.reply = Mock(side_effect=TimeoutError('连接超时'))
+        self.ask()
+        job = self.finish()[-1]
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('写入', job['retryReason'])
+        self.assertEqual(self.reply.call_count, 1)
+
     def test_shared_turn_budget_allows_summary_after_twelve_turns(self):
         self.engine.handle(dict(cmd='hello', window='chat'))
         self.assertEqual(self.events[-1]['turnBudget'], 100)
@@ -643,7 +697,7 @@ class ProtocolTests(unittest.TestCase):
     def test_codex_ignores_commentary_and_foreign_turn(self):
         class Peer:
             def call(self, method, params, **kwargs):
-                return {'thread': {'id': 's'}, 'turn': {'id': 't'}, 'sandbox': {'type': 'readOnly'},
+                return {'thread': {'id': 's'}, 'turn': {'id': 't'}, 'cwd': '.', 'sandbox': {'type': 'readOnly'},
                         'model': 'reported', 'reasoningEffort': 'xhigh'}
 
             def events(self):
@@ -677,6 +731,10 @@ class ProtocolTests(unittest.TestCase):
             early = []
 
             def call(self, method, params):
+                if method == 'session/working-directory/get':
+                    return dict(cwd='.')
+                if method == 'session/query':
+                    return dict(kind='command', execution=dict(result=dict(kind='success', text='preset read-only')))
                 return {'messageId': 'm'}
 
             def events(self):

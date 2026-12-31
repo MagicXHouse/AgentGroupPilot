@@ -9,7 +9,7 @@ import time
 import uuid
 
 from . import account, codex_path, runtimes
-from .coordination import build_prompt, context, delegation, materials, split_reply, workspace
+from .coordination import build_prompt, check_session_scope, context, delegation, materials, split_reply, workspace
 from .handoff import Handoff
 from .models import selection
 from .recovery import MAX_ATTEMPTS, plan
@@ -54,6 +54,8 @@ class Engine:
             CREATE TABLE IF NOT EXISTS board(rev INTEGER, value TEXT);
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, provider_id TEXT, cwd TEXT, perm TEXT);
+            CREATE TABLE IF NOT EXISTS session_changes(
+                sid TEXT PRIMARY KEY, provider_id TEXT, cwd TEXT, perm TEXT, dsh_root TEXT);
         """)
         row = self.db.execute('SELECT * FROM board').fetchone()
         self.rev, self.board = (row[0], json.loads(row[1])) if row else (0, None)
@@ -95,7 +97,8 @@ class Engine:
         with self.lock:
             if cmd == 'hello':
                 self.emit(dict(kind='hello', target=source, board=self.board, rev=self.rev, turnBudget=BUDGET,
-                               flowModes=self.flow_modes.copy(), modelPicker=True,
+                               flowModes=self.flow_modes.copy(), modelPicker=True, globalAccess=True,
+                               accessSwitch=True, dshRoots=self._dsh_roots(),
                                handoffs=[h.snapshot() for h in self.handoffs.values()],
                                jobs=list(self.jobs.values()), defaults=runtimes.detect(), account=self.account_info,
                                bookmarks=True, runtimeCheck=True))
@@ -140,7 +143,11 @@ class Engine:
                             raise ValueError('请在主画布删除工作流')
                         self._delete_flow(request['flow'], request['rev'])
                     else:
-                        self._store(request['board'], request['rev'])
+                        grant = request.get('grantGlobal') if source == 'main' else None
+                        change = request.get('accessChange')
+                        if change is not None and source != 'main':
+                            raise ValueError('请在主画布确认会话权限和目录。')
+                        self._store(request['board'], request['rev'], grant=grant, change=change)
                 except Exception as exc:
                     self.emit(dict(kind='reset', target=source, board=self.board, rev=self.rev,
                                    message=str(exc)))
@@ -247,7 +254,8 @@ class Engine:
                 if run['tool'] == 'Codex':
                     member = node
                     break
-        writable = bool(member and member['perm'] == '允许写入')
+        writable = bool(member and runtimes.can_write(member['perm']))
+        full = bool(member and member['perm'] == runtimes.GLOBAL_ACCESS)
         label = member['name'] + ' · ' + member['perm'] if member else '本机目录 · 只读'
         self.check_stop.set()
         stop = self.check_stop = threading.Event()
@@ -256,7 +264,7 @@ class Engine:
         def check():
             try:
                 cwd = workspace(self.directory, member) if member else self.directory
-                result = runtimes.check_environment(board['settings'], cwd, writable, stop)
+                result = runtimes.check_environment(board['settings'], cwd, writable, stop, full)
             except Exception as exc:
                 result = dict(ok=False, message=str(exc)[:420] or '检查失败，请重试。')
             with self.lock:
@@ -382,6 +390,7 @@ class Engine:
         with self.db:
             self.db.executemany('DELETE FROM jobs WHERE id=?', ((i,) for i in ids))
             self.db.executemany('DELETE FROM sessions WHERE sid=?', ((s,) for s in sessions))
+            self.db.executemany('DELETE FROM session_changes WHERE sid=?', ((s,) for s in sessions))
             self.db.execute('UPDATE board SET rev=?, value=?',
                             (rev + 1, json.dumps(board, ensure_ascii=False)))
         for jid in ids:
@@ -390,14 +399,81 @@ class Engine:
         self.flow_modes.pop(key, None)
         self.emit(dict(kind='flowDeleted', flow=key, closed=closed, board=board, rev=self.rev))
 
-    def _store(self, board, rev, *, codex_repaired=False):
+    def _dsh_roots(self):
+        # The UI represents the per-member managed workspace by a blank field.
+        managed = (self.directory / 'workspaces').resolve()
+        return {sid: '' if Path(root).parent == managed else root
+                for sid, root in self.db.execute('SELECT sid,dsh_root FROM session_changes WHERE dsh_root IS NOT NULL')}
+
+    def session_scope(self, sid, saved):
+        """Keep the last verified provider binding until the next successful resume."""
+        with self.lock:
+            change = self.db.execute('SELECT cwd,perm FROM session_changes WHERE sid=? AND provider_id=?',
+                                     (sid, saved[0])).fetchone()
+            return change or saved[1:]
+
+    def _access_change(self, board, change):
+        # Called under the engine lock. Only bind the current sessions of this
+        # member, never archived sessions or a provider supplied by the client.
+        if (not isinstance(change, dict) or change.get('confirmed') is not True
+                or board['work'] != self.board['work'] or change.get('mode') not in ('keep', 'fresh')):
+            raise ValueError('请重新确认会话处理方式。')
+        key = board['work']
+        flow = next(f for f in self.board['flows'] if f['key'] == key)
+        updated = next(f for f in board['flows'] if f['key'] == key)
+        old, new = (next(n for n in f['members'] if n['id'] == change['node']) for f in (flow, updated))
+        if new['perm'] not in ('只读', '允许写入', runtimes.GLOBAL_ACCESS):
+            raise ValueError('未知的权限设置。')
+        team = {t['id'] for t in flow['tasks'] if t.get('teamId') == old.get('teamId')}
+        if (any(c.flow == key and c.task in team for c in self.active.values())
+                or any(h.flow == key and h.task in team for h in self.handoffs.values())):
+            raise ValueError('团队仍在协作或交接，请等本轮结束后再更改权限或目录。')
+        cwd = str(workspace(self.directory, new))
+        changes = []
+        for scope, runs in old['runs'].items():
+            if not runs:
+                continue
+            previous = runs[-1]
+            sid = previous['sid']
+            current = new['runs'][scope][-1]
+            row = self.db.execute(
+                'SELECT s.provider_id,coalesce(c.dsh_root,s.cwd) FROM sessions s '
+                'LEFT JOIN session_changes c ON c.sid=s.sid AND c.provider_id=s.provider_id WHERE s.sid=?',
+                (sid,)).fetchone()
+            if not row:
+                continue
+            # Harness 0.2.2 restores its original writable root even after
+            # working-directory/set. Remember it across read-only moves and restarts.
+            root = row[1] if previous['tool'] == 'DeepSeek' else None
+            requires_new = root and new['perm'] == '允许写入' and Path(root) != Path(cwd)
+            if requires_new and sid == current['sid']:
+                raise ValueError('DeepSeek 的写入范围仍在原目录，请选择新建会话。')
+            if change['mode'] == 'fresh' or requires_new:
+                if sid == current['sid'] or self.db.execute('SELECT 1 FROM sessions WHERE sid=?',
+                                                           (current['sid'],)).fetchone():
+                    raise ValueError('请为已使用的会话创建空白会话。')
+                continue
+            if current['sid'] != sid or current['tool'] != previous['tool']:
+                raise ValueError('会话或工具已变化，请重新核对。')
+            changes.append((sid, row[0], cwd, new['perm'], root))
+        return changes
+
+    def _store(self, board, rev, *, codex_repaired=False, grant=None, change=None):
         if rev != self.rev:
             raise ValueError('其他窗口刚保存了修改，本窗已同步，请重试')
+        # A general board save or template must not grant full access implicitly.
+        def grants(data):
+            return {(f['key'], n['id']) for f in (data or {}).get('flows', [])
+                    for n in f.get('members', []) if n.get('perm') == runtimes.GLOBAL_ACCESS}
+        added = grants(board) - grants(self.board)
+        if added and (not grant or added != {(board['work'], grant)}):
+            raise ValueError('请在主画布的节点配置中单独确认该成员的全局读写权限。')
         if self.board and not {f['key'] for f in self.board['flows']}.issubset(
                 f['key'] for f in board['flows']):
             raise ValueError('请使用「删除当前工作流」并确认删除')
         for handoff in self.handoffs.values():
             handoff.validate(board)
+        changes = self._access_change(board, change) if change is not None else []
         for chain in self.active.values():
             # A manual switch can race a sender which hasn't reserved its recipients yet.
             team = next(f for f in self.board['flows'] if f['key'] == chain.flow)
@@ -422,11 +498,13 @@ class Engine:
                 if settings(new) != settings(old) or board['settings'] != chain.board['settings']:
                     raise ValueError('成员正在工作，请先停止协作再修改它的配置或交接')
         with self.db:
+            self.db.executemany('INSERT OR REPLACE INTO session_changes VALUES(?,?,?,?,?)', changes)
             self.db.execute('DELETE FROM board')
             self.db.execute('INSERT INTO board VALUES(?,?)',
                             (rev + 1, json.dumps(board, ensure_ascii=False)))
         self.rev, self.board = rev + 1, board
-        self.emit(dict(kind='board', board=board, rev=self.rev, codexRepaired=codex_repaired))
+        self.emit(dict(kind='board', board=board, rev=self.rev, codexRepaired=codex_repaired,
+                       dshRoots=self._dsh_roots()))
 
     def _retry_request(self, req):
         """Rebuild a failed user request, never a peer's private feedback."""
@@ -642,7 +720,7 @@ class Engine:
                 with self.lock:
                     if chain.stop.is_set() or chain.chat_only:
                         raise
-                    if not self._wait_retry(chain, job, exc, ctx[2]['perm'] == '允许写入',
+                    if not self._wait_retry(chain, job, exc, runtimes.can_write(ctx[2]['perm']),
                                             facing_user and job['source'] == '你'):
                         raise
 
@@ -685,18 +763,19 @@ class Engine:
             node = dict(node, perm='只读')
         sid = run['sid']
         cwd = workspace(self.directory, node)
-        writable = node['perm'] == '允许写入'
+        writable = runtimes.can_write(node['perm'])
         with self.lock:
             row = self.db.execute('SELECT * FROM sessions WHERE sid=?', (sid,)).fetchone()
             previous_turn = None
             if row and run['tool'] == 'Codex':
                 previous_turn = next((j['turn'] for j in reversed(self.jobs.values())
                                       if j['sid'] == sid and j.get('provider') == row[1] and j.get('turn')), None)
-        if row and row[2:] != (str(cwd), ctx[2]['perm']):
-            raise ValueError('工作目录或权限已变，请先用「新会话接手」创建干净会话')
+        if row:
+            check_session_scope(self, sid, row[1:], cwd, ctx[2]['perm'])
         filtered = [m for m in peers if m['id'] in permissions]
         docs = materials(cwd, node['docs'])
         config = dict(chain.board['settings'], references=[d['folder'] for d in docs if 'folder' in d],
+                      global_access=writable and node['perm'] == runtimes.GLOBAL_ACCESS,
                       on_limits=self._limits_updated, previous_turn=previous_turn,
                       on_codex_path=self._verified_codex)
         if run['tool'] == 'Codex':

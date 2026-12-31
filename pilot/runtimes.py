@@ -15,6 +15,20 @@ from .recovery import PreflightError, ProviderError
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WINDOWS = os.name == 'nt'
 PROBE_SECONDS = 30
+GLOBAL_ACCESS = '全局读写'
+SANDBOX_TYPES = {'read-only': 'readOnly', 'workspace-write': 'workspaceWrite',
+                 'danger-full-access': 'dangerFullAccess'}
+
+
+def can_write(permission):
+    return permission in ('允许写入', GLOBAL_ACCESS)
+
+
+def sandbox_mode(writable, global_access):
+    # A read-only turn (e.g. handoff) always overrides the node's normal access.
+    if not writable:
+        return 'read-only'
+    return 'danger-full-access' if global_access is True else 'workspace-write'
 
 
 def detect():
@@ -128,14 +142,16 @@ def initialize_codex(peer, experimental=False):
     peer.call('initialized', {}, notify=True)
 
 
-def probe_sandbox(peer, cwd, writable):
+def probe_sandbox(peer, cwd, mode):
     """Exercise process creation and directory access, without creating a turn or writing files."""
     shell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     # Read-only MXC sessions may restrict .NET method calls. Use built-in cmdlets.
     script = ("$ErrorActionPreference = 'Stop'; "
               "Get-ChildItem -LiteralPath . -Force | Select-Object -First 1 | Out-Null; "
               "Write-Output 'AGP_PROBE_OK'")
-    policy = dict(type='workspaceWrite' if writable else 'readOnly', networkAccess=False)
+    policy = dict(type=SANDBOX_TYPES[mode])
+    if mode != 'danger-full-access':
+        policy['networkAccess'] = False
     result = peer.call('command/exec', dict(
         command=[str(shell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
         cwd=str(cwd), timeoutMs=PROBE_SECONDS * 1000, sandboxPolicy=policy))
@@ -153,7 +169,7 @@ def probe_sandbox(peer, cwd, writable):
         raise RuntimeError('未收到沙箱自检成功标记，请检查 PowerShell 输出。')
 
 
-def open_codex(binary, cwd, writable, stop, experimental=False):
+def open_codex(binary, cwd, mode, stop, experimental=False):
     """Retry only the preflight. No thread or prompt has been opened here."""
     args = [binary, 'app-server', '--stdio']
     mxc = retried = False
@@ -168,10 +184,22 @@ def open_codex(binary, cwd, writable, stop, experimental=False):
             peer.timeout = PROBE_SECONDS + 5 if WINDOWS else 15
             initialize_codex(peer, experimental)
             if WINDOWS:
+                if mode != 'danger-full-access':
+                    # With no Windows backend the CLI can report readOnly yet run
+                    # without isolation. Check before executing even the probe.
+                    result = peer.call('config/read', dict(includeLayers=False, excludeOrigins=True))
+                    config = result.get('config') if isinstance(result, dict) else None
+                    windows = config.get('windows') if isinstance(config, dict) else None
+                    backend = windows.get('sandbox') if isinstance(windows, dict) else None
+                    if mxc and backend != 'mxc':
+                        raise RuntimeError('无法确认 Windows 沙箱已启用，请检查 Codex 安装和配置。')
+                    if backend not in ('elevated', 'unelevated', 'mxc'):
+                        mxc = True
+                        continue
                 try:
-                    probe_sandbox(peer, cwd, writable)
+                    probe_sandbox(peer, cwd, mode)
                 except RuntimeError as exc:
-                    if not mxc and any(reason in str(exc).lower() for reason in (
+                    if mode != 'danger-full-access' and not mxc and any(reason in str(exc).lower() for reason in (
                             'app runtime provisioning service is unavailable',
                             'orchestrator_helper_exit_nonzero')):
                         mxc = True
@@ -194,14 +222,14 @@ def open_codex(binary, cwd, writable, stop, experimental=False):
                           '请稍后在「运行设置」中重新检查。')
             else:
                 detail = str(exc)
-            scope = 'MXC 沙箱' if mxc else '默认环境'
+            scope = GLOBAL_ACCESS if mode == 'danger-full-access' else ('MXC 沙箱' if mxc else '默认环境')
             raise PreflightError(f'Codex {scope}自检失败，未发送给模型。{detail}') from exc
         finally:
             if not ready:
                 peer.close(False)
 
 
-def check_environment(settings, cwd, writable, stop):
+def check_environment(settings, cwd, writable, stop, global_access=False):
     """Use local settings and discovery only. Never open a model session."""
     saved = settings.get('codex', '')
     binary = codex_path.resolve(saved)
@@ -211,10 +239,11 @@ def check_environment(settings, cwd, writable, stop):
         report['message'] = '未找到 Codex，请确认安装完成后重新检查，或在下方填写 codex.exe 的完整路径并保存。'
     else:
         try:
-            peer, mxc = open_codex(binary, cwd, writable, stop)
+            mode = sandbox_mode(writable, global_access)
+            peer, mxc = open_codex(binary, cwd, mode, stop)
             peer.close(True)
             report.update(ok=True, mxc=mxc, message=(
-                '默认沙箱初始化失败，已通过 MXC 验证命令执行和目录读取。' if mxc else
+                '已通过 MXC 沙箱验证命令执行和目录读取。' if mxc else
                 '已通过命令执行和目录读取检查。' if WINDOWS else '已连接 Codex 服务。'))
             if binary != saved:
                 report['codexPath'] = binary
@@ -272,10 +301,23 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
             raise WriterBusy('交接会话正被其他客户端占用，请稍后重试或手动接手。') from exc
         result = fork_idle_thread(peer, options, previous_turn)
         forked = True
-    expected = 'workspaceWrite' if mode == 'workspace-write' else 'readOnly'
+    expected = SANDBOX_TYPES[mode]
     reported = (result.get('sandbox') or {}).get('type')
     if reported != expected:
         raise RuntimeError(f'Codex 返回权限 {reported}，与所选的 {mode} 不符，未发送。请检查本机权限设置。')
+    if session:
+        # A resumed thread can carry its former workspace. Check the effective
+        # launch directory and writable roots before tracking or sending a turn.
+        actual = result.get('cwd')
+        workspace_roots = result.get('runtimeWorkspaceRoots')
+        sandbox = result['sandbox']
+        if (not actual or Path(actual).resolve() != Path(cwd).resolve()
+                or (mode == 'workspace-write' and (
+                    not workspace_roots or any(Path(p).resolve() != Path(cwd).resolve()
+                                               for p in [*workspace_roots, *sandbox.get('writableRoots', [])])))):
+            raise RuntimeError('Codex 未确认新的工作目录或写入范围，未发送。请核对配置。')
+        if mode != 'danger-full-access' and sandbox.get('networkAccess'):
+            raise RuntimeError('Codex 返回的联网权限与配置不符，未发送。')
     thread = result['thread']['id']
     if session and not forked and thread != session:
         raise RuntimeError('恢复的 Codex 会话不匹配')
@@ -324,11 +366,29 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
 
 
 def deepseek(peer, cwd, mode, model, session, prompt, track, progress):
+    if mode not in SANDBOX_TYPES:
+        raise ValueError('未知的 DeepSeek 权限模式，未发送。')
     peer.call('initialize', dict(cwd=cwd, provider='deepseek-official', model=model,
-                                 approvalRequests=True, permissionMode=mode))
+                                 approvalRequests=True))
     sid = session or 'session-' + uuid.uuid4().hex
     if session:
         peer.call('session/resume', dict(sessionId=sid, permissionMode=mode))
+        # initialize(cwd) does not replace the restored directory in Harness.
+        # The host separately enforces the session's original write root.
+        current = peer.call('session/working-directory/get', dict(sessionId=sid))
+        if current.get('cwd') and Path(current['cwd']).resolve() != Path(cwd).resolve():
+            peer.call('session/working-directory/set', dict(sessionId=sid, path=cwd))
+            current = peer.call('session/working-directory/get', dict(sessionId=sid))
+        if not current.get('cwd') or Path(current['cwd']).resolve() != Path(cwd).resolve():
+            raise RuntimeError('DeepSeek 未确认当前工作目录，未发送。请核对配置。')
+    # Harness restores the session's persisted preset on resume. The process
+    # default alone cannot downgrade a writable session for a read-only turn.
+    grant = peer.call('session/query', dict(sessionId=sid, contentBlocks=[
+        dict(type='text', text='/permission ' + mode)]))
+    result = (grant.get('execution') or {}).get('result') or {}
+    if (grant.get('kind') != 'command' or result.get('kind') != 'success'
+            or result.get('text') != 'preset ' + mode):
+        raise RuntimeError('无法核实 DeepSeek 本轮权限，未发送任务。请检查 Harness 版本和权限预设。')
     # Preserve permission notifications from resume, ignore historical turns until our inbox receipt.
     message = peer.call('session/prompt', dict(sessionId=sid, contentBlocks=[
         dict(type='text', text=prompt)]))['messageId']
@@ -375,9 +435,9 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
     binary = codex_path.resolve(saved) if is_codex else config['dsh']
     if not binary or not Path(binary).is_absolute() or not Path(binary).is_file():
         raise ValueError('未找到 ' + tool + '，请在画布的「运行设置」指定程序路径')
-    mode = 'workspace-write' if writable else 'read-only'
+    mode = sandbox_mode(writable, config.get('global_access'))
     if is_codex:
-        peer, _ = open_codex(binary, cwd, writable, stop, bool(config.get('references')))
+        peer, _ = open_codex(binary, cwd, mode, stop, bool(config.get('references')))
         model = config.get('codexModel', '')
     else:
         args = [binary, '--profile', 'sdk']

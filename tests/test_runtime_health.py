@@ -15,6 +15,9 @@ TIMED_OUT = dict(exitCode=124, stdout='', stderr='')
 
 
 class FakePeer:
+    backend = 'elevated'
+    mxc_backend = 'mxc'
+
     def __init__(self, args, probe, fail_turn=False):
         self.args = args
         self.calls = []
@@ -24,6 +27,9 @@ class FakePeer:
 
     def call(self, method, params, **kwargs):
         self.calls.append((method, params))
+        if method == 'config/read':
+            backend = self.mxc_backend if 'windows.sandbox="mxc"' in self.args else self.backend
+            return dict(config=dict(windows=dict(sandbox=backend) if backend else None))
         if method == 'command/exec':
             self.probe_timeout = self.timeout
             if isinstance(self.probe, Exception):
@@ -68,6 +74,57 @@ class HealthTests(unittest.TestCase):
         return runtimes.run(self.settings, 'Codex', self.cwd, False, '', 'offline', self.stop,
                             lambda *args: None, lambda *args: None)
 
+    def test_full_access_preflight_and_thread_match_and_read_only_wins(self):
+        config = dict(self.settings, global_access=True)
+        def send(writable):
+            return runtimes.run(config, 'Codex', self.cwd, writable, '', 'offline', self.stop,
+                                lambda *args: None, lambda *args: None)
+        with self.fake(OK):
+            with self.assertRaisesRegex(RuntimeError, '权限'):
+                send(True)
+        peer, = self.peers
+        self.assertEqual(dict(peer.calls)['command/exec']['sandboxPolicy'], {'type': 'dangerFullAccess'})
+        self.assertEqual(dict(peer.calls)['thread/start']['sandbox'], 'danger-full-access')
+        self.assertNotIn('turn/start', dict(peer.calls))
+        with self.fake(OK):
+            self.assertEqual(send(False), 'ok')
+        self.assertEqual(dict(self.peers[-1].calls)['thread/start']['sandbox'], 'read-only')
+
+    def test_deepseek_uses_selected_scope_for_launch_initialize_and_resume(self):
+        import os
+        from unittest.mock import Mock
+        for write, full, mode in ((True, True, 'danger-full-access'), (False, True, 'read-only'),
+                                  (True, False, 'workspace-write')):
+            peer = Mock()
+            peer.call.side_effect = [{}, {}, dict(cwd=str(self.cwd)), dict(kind='command', execution=dict(
+                result=dict(kind='success', text='preset ' + mode))), {'messageId': 'm'}]
+            peer.events.return_value = [dict(method='session.event', params=dict(sessionId='s', event=dict(
+                type='sandbox/mode', data={'mode': 'wrong'})))]
+            with patch.object(runtimes, 'Peer', return_value=peer) as spawn:
+                with self.assertRaisesRegex(RuntimeError, '权限'):
+                    runtimes.run(dict(dsh=sys.executable, global_access=full, model='test'), 'DeepSeek',
+                                 self.cwd, write, 's', 'offline', self.stop, Mock(), Mock())
+            self.assertIsNot(spawn.call_args.args[2], os.environ)
+            self.assertEqual(spawn.call_args.args[2]['DSH_PERMISSION_MODE'], mode)
+            calls = peer.call.call_args_list
+            self.assertEqual([c.args[0] for c in calls],
+                             ['initialize', 'session/resume', 'session/working-directory/get',
+                              'session/query', 'session/prompt'])
+            self.assertEqual(calls[1].args[1], dict(sessionId='s', permissionMode=mode))
+            self.assertEqual(calls[3].args[1], dict(sessionId='s', contentBlocks=[
+                dict(type='text', text='/permission ' + mode)]))
+
+    def test_deepseek_requires_confirmed_permission_before_sending_any_task(self):
+        from unittest.mock import Mock
+        for response in (dict(kind='prompt'), dict(kind='command', execution=dict(
+                result=dict(kind='success', text='preset danger-full-access')))):
+            peer = Mock()
+            peer.call.side_effect = [{}, {}, dict(cwd='.'), response]
+            with self.assertRaisesRegex(RuntimeError, '权限'):
+                runtimes.deepseek(peer, '.', 'read-only', 'm', 'old', 'task', Mock(), Mock())
+            self.assertEqual([c.args[0] for c in peer.call.call_args_list],
+                             ['initialize', 'session/resume', 'session/working-directory/get', 'session/query'])
+
     def test_probe_does_not_open_a_thread_or_send(self):
         with self.fake(OK):
             report = runtimes.check_environment(self.settings, self.cwd, True, self.stop)
@@ -75,12 +132,33 @@ class HealthTests(unittest.TestCase):
         self.assertFalse(report['mxc'])
         self.assertFalse(report['deepseek'])
         peer, = self.peers
-        self.assertEqual([method for method, _ in peer.calls], ['initialize', 'initialized', 'command/exec'])
+        self.assertEqual([method for method, _ in peer.calls],
+                         ['initialize', 'initialized', 'config/read', 'command/exec'])
         self.assertEqual(peer.calls[-1][1]['sandboxPolicy'], dict(type='workspaceWrite', networkAccess=False))
         script = peer.calls[-1][1]['command'][-1]
         self.assertIn('Get-ChildItem', script)
         self.assertNotIn('::', script)
         self.assertTrue(peer.closed)
+
+    def test_missing_windows_backend_never_executes_without_confirmed_sandbox(self):
+        with patch.object(FakePeer, 'backend', None), self.fake(OK, OK):
+            self.assertEqual(self.send(), 'ok')
+        first, second = self.peers
+        self.assertNotIn('command/exec', dict(first.calls))
+        self.assertTrue(first.closed)
+        self.assertIn('windows.sandbox="mxc"', second.args)
+        self.assertEqual(dict(second.calls)['thread/start']['sandbox'], 'read-only')
+
+    def test_unconfirmed_mxc_blocks_workspace_write_before_probe_or_prompt(self):
+        with patch.object(FakePeer, 'backend', None), patch.object(FakePeer, 'mxc_backend', None), self.fake(OK, OK):
+            report = runtimes.check_environment(self.settings, self.cwd, True, self.stop)
+        self.assertFalse(report['ok'])
+        self.assertIn('无法确认 Windows 沙箱', report['message'])
+        self.assertEqual(len(self.peers), 2)
+        for peer in self.peers:
+            self.assertTrue(peer.closed)
+            self.assertNotIn('command/exec', dict(peer.calls))
+            self.assertNotIn('thread/start', dict(peer.calls))
 
     def test_recover_before_prompt_with_same_restrictions(self):
         with self.fake(RuntimeError(UNAVAILABLE), OK):
@@ -140,7 +218,7 @@ class HealthTests(unittest.TestCase):
         first, second = self.peers
         self.assertGreater(first.timeout, 30)
         self.assertFalse(first.calls)
-        self.assertEqual([m for m, _ in second.calls], ['command/exec'])
+        self.assertEqual([m for m, _ in second.calls], ['config/read', 'command/exec'])
         self.assertTrue(first.closed and second.closed)
 
     def test_second_timeout_explains_failure_without_sending(self):

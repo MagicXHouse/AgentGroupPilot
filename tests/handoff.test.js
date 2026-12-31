@@ -80,6 +80,93 @@ test('resume requests are scoped to the observed attempt and blocked jobs requir
   assert.deepEqual(posts.at(-1), { op:'pilot', cmd:'retryNow', jobId:'j', status:'blocked', attempt:1, confirmed:true })
 })
 
+test('access choices keep Codex history, exclude plain document edits and preserve pinned windows', () => {
+  const { run, posts } = fixture()
+  run(`member.perm='只读'; member.folder='D:/work'; member.docs='new.md'
+    canSwitchAccess=true`)
+  assert.equal(run("accessPlan(member, 'D:/work', '只读')"), null)
+  assert.equal(run("accessPlan(member, 'D:/next', '允许写入').mustStart"), false)
+  assert.equal(run("accessPlan(member, 'D:/work', globalAccess).mustStart"), false)
+  run(`const plan=accessPlan(member, 'D:/next', '允许写入')
+    newAccessSessions(member, 'first', plan.fresh)
+    persist(undefined,{node:'n',mode:'keep',confirmed:true})`)
+  assert.deepEqual(posts.at(-1).accessChange, {node:'n',mode:'keep',confirmed:true})
+  assert.equal(run('current(member).sid'), 'old')
+  assert.equal(run('resolve("a").old'), false)
+  run("newAccessSessions(member, 'first')")
+  assert.equal(run('resolve("a").old'), true)
+  assert.equal(run('current(member).note'), '')
+})
+
+test('DeepSeek remembers the original write directory across read-only moves and only rotates affected sessions', () => {
+  const { run } = fixture()
+  run(`canSwitchAccess=true; member.perm='只读'; member.folder='D:/A'
+    current(member).tool='DeepSeek'`)
+  assert.equal(run("accessPlan(member, 'D:/A', '允许写入').mustStart"), false)
+  assert.equal(run("accessPlan(member, 'D:/B', '允许写入').mustStart"), true)
+  assert.equal(run("accessPlan(member, 'D:/B', '只读').mustStart"), false)
+  assert.equal(run("accessPlan(member, 'D:/B', globalAccess).mustStart"), false)
+  run("member.folder='D:/B'; dshRoots={old:'D:/A'}")
+  assert.equal(run("accessPlan(member, 'D:/B', '允许写入').mustStart"), true)
+  assert.equal(run("accessPlan(member, 'd:/a/', '允许写入').mustStart"), false)
+  run(`member.runs.other=[{sid:'kept',tool:'Codex',verified:true}]
+    const plan=accessPlan(member, 'D:/B', '允许写入')
+    newAccessSessions(member, 'first', plan.fresh)`)
+  assert.equal(run('plan.mustStart'), false)
+  assert.equal(run('member.runs.other.length'), 1)
+  assert.equal(run('current(member).num'), 2)
+})
+
+test('node settings confirm a directory change and hold saves while a teammate is working', () => {
+  const { run, posts, overlay } = fixture()
+  run(`canSwitchAccess=true
+    Object.assign(member,{perm:'只读',folder:'D:/A',to:[],tool:'Codex',job:'review'})
+    member.runs.empty=[{sid:'unused',tool:'Codex'}]
+    const fields = {name:member.name,job:member.job,folder:member.folder,perm:member.perm,docs:'',
+                    accessMode:'keep',role:'工头',scope:'跨任务共用',tool:'DeepSeek'}
+    const controls=Object.entries(fields).map(([name,value])=>({name,value,options:[{}],dataset:{}}))
+    const dom = Object.fromEntries(controls.map(c=>['[name='+c.name+']',c]))
+    dom['#docs']=dom['[name=docs]']
+    overlay.querySelectorAll=()=>controls
+    const query=s=>dom[s]??={querySelector:query,dataset:{},style:{},classList:{add(){}}}
+    document.querySelector=overlay.querySelector=query
+    render=()=>{}
+    configure(member)`)
+  assert.match(overlay.innerHTML,/保留原会话与上下文/)
+  assert.equal(run("query('#access-choice').hidden"),true)
+  run(`const folder=query('[name=folder]'); folder.value='D:/B'; folder.oninput()
+    records.push({flow:'team',node:'other',task:'first',status:'waiting'})
+    const confirmEdit=()=>action({dataset:{act:'confirm'}})`)
+  assert.equal(run("query('#access-choice').hidden"),false)
+  assert.equal(run("query('[data-act=confirm]').textContent"),'确认更改并保存')
+  const before=posts.length
+  run("confirmEdit()")
+  assert.equal(posts.length,before)
+  assert.equal(run("member.folder"),'D:/A')
+  run("records.pop(); confirmEdit()")
+  assert.deepEqual(posts.at(-1).accessChange,{node:'n',mode:'keep',confirmed:true})
+  assert.equal(run("member.folder"),'D:/B')
+  assert.equal(run("current(member).tool"),'Codex')
+  assert.equal(run("member.runs.empty[0].tool"),'DeepSeek')
+})
+
+test('an older host still archives used sessions when changing full access', () => {
+  const { run } = fixture()
+  run(`member.perm='只读'; member.to=[]; member.tool='Codex'
+    member.runs.unused=[{sid:'empty',tool:'Codex',note:''}]
+    switchGlobalAccess(member,globalAccess,'first')
+    member.perm=globalAccess`)
+  assert.equal(run('resolve("a").old'), true)
+  assert.equal(run('resolve("a").r.sid'), 'old')
+  assert.equal(run('current(member).note'), '')
+  assert.equal(run('member.runs.unused.length'), 1)
+  assert.match(run('accessBadge(member)'), /全局读写/)
+  assert.equal(run("instantiateTeam({members:[member],withPaths:true},'new')[0].perm"), '只读')
+  run(`current(member).note='work'; switchGlobalAccess(member,'只读','first')`)
+  assert.equal(run('current(member).num'), 3)
+  assert.equal(run('current(member).note'), '')
+})
+
 test('a paused pane sends only explicit read-only chat even with an outdated checkbox', () => {
   const { run, posts } = fixture('a')
   run(`flowModes = { team: 'paused' }

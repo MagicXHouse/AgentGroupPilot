@@ -1824,6 +1824,42 @@ small,
 .modal.node-config {
   width: 800px;
 }
+.global-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #fff0dc;
+  color: #93420e;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.block > .global-badge {
+  position: absolute;
+  top: -10px;
+  left: 14px;
+  border: 1px solid #f2cf9b;
+  pointer-events: none;
+}
+#global-warning {
+  border: 1px solid #f2cf9b;
+  border-radius: 10px;
+  padding: 12px 14px;
+  line-height: 1.7;
+  background: #fff8ee;
+  color: #803a12;
+}
+#global-warning .chk {
+  margin-top: 8px;
+  background: white;
+  cursor: pointer;
+}
+#access-choice small {
+  display: block;
+  margin-top: 8px;
+  line-height: 1.6;
+}
 .node-config .mcontent > * {
   flex-shrink: 0;
 }

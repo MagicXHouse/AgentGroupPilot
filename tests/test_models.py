@@ -32,7 +32,7 @@ class ModelTests(unittest.TestCase):
         if method == 'config/read':
             return dict(config=self.config)
         if method in ('thread/start', 'thread/resume'):
-            return dict(thread=dict(id='s'), sandbox=dict(type='readOnly'), model=params['model'],
+            return dict(thread=dict(id='s'), cwd=params['cwd'], sandbox=dict(type='readOnly'), model=params['model'],
                         reasoningEffort='high' if self.mismatch else params['config']['model_reasoning_effort'])
         if method == 'turn/start':
             return dict(turn=dict(id='t'))

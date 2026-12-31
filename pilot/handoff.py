@@ -4,7 +4,7 @@ import json
 import threading
 import uuid
 
-from .coordination import context, materials, workspace
+from .coordination import check_session_scope, context, materials, workspace
 from .models import selection
 
 READY = '[[AGP_READY]]'
@@ -130,8 +130,8 @@ class Handoff:
     def exchange(self):
         flow, task, node, old, _ = self.ctx
         cwd = workspace(self.engine.directory, node)
-        if (str(cwd), node['perm']) != (self.folder, self.perm):
-            raise ValueError('原会话的目录或权限已变，请改用手动接手。')
+        check_session_scope(self.engine, self.sid, (self.old_id, self.folder, self.perm), cwd, node['perm'])
+        self.folder, self.perm = str(cwd), node['perm']
         docs = materials(cwd, node['docs'])
         brief = dict(工作流=flow['name'], 工作流目标=flow['goal'], 任务=task['name'], 任务目标=task['goal'],
                      成员=node['name'], 工作定位=node['job'], 身份='工头' if node['lead'] else '打工仔',
