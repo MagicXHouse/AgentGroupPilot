@@ -173,12 +173,59 @@ function showRuntimeHealth() {
   button.title = '运行设置 · ' + (pending ? '正在自检' : !ok ? '环境自检失败' : mxc ? 'MXC 沙箱可用' : '环境自检通过')
   button.setAttribute('aria-label', button.title)
 }
+let canUpdate = false, updateInfo = null
+const updateNames = { flow: '工作流执行', desk: '狗腿子', wecom: '企微消息' }
+function updatePanel(f, info) {
+  const busy = info?.pending
+  const title = `<div class="spread"><strong>热更新</strong><span class="grow ellipsis">${esc(f.name)}</span>
+    ${busy ? '<small>正在检查或切换…</small>' : btn('hotUpdate', icon('follow', 14) + '检查改动', 'button compact', 'inspect')}</div>`
+  if (!info || busy) return title + '<small>检查本地程序文件。仅更新当前工作流，不中断其他团队。</small>'
+  if (info.error) return title + `<div class="update-warn">${esc(info.error)} 本次没有切换版本。</div>`
+  const result = info.applied ? `<b class="update-done">${info.applied === 'undo' ? '已回退' : '已切换'} · 下一次请求生效</b>` : ''
+  const actions = Object.keys(info.changes || {})
+  const controls = !info.busy && actions.length > 1 ? btn('hotUpdate','全部更新','button compact','all') : ''
+  const undo = info.prior && !info.busy ? btn('hotUpdate','回退到 ' + esc(info.prior),'textlink','undo') : ''
+  const rows = actions.map((k) => `<div class="spread update-row">
+    <div class="grow"><strong>${updateNames[k]}</strong><small>${esc(info.changes[k].join('、'))}</small></div>
+    ${info.busy ? '' : btn('hotUpdate','更新','primary compact',k,'更新' + updateNames[k])}</div>`).join('')
+  const restart = info.restart?.length ? `<div class="update-warn">以下文件需要重启应用才能更新，未包含在内。<br>${esc(info.restart.join('、'))}</div>` : ''
+  return title + result + `<div class="spread"><small>当前版本 ${esc(info.version)}</small>${controls}${undo}</div>` +
+    (rows || (info.applied ? '' : '<small>当前工作流没有可热更新的改动。</small>')) +
+    (info.busy ? `<div class="update-warn">${esc(info.busy)}</div>` : '') + restart +
+    '<small>仅加载可信的本地代码。切换和回退即时生效，不改任务数据。下次启动以磁盘上的代码为准。</small>'
+}
+function updateView(info) {
+  updateInfo = info
+  const panel = $('#hot-update')
+  if (panel && info.flow === flow()?.key) panel.innerHTML = updatePanel(flow(),info)
+}
+function hotAction(k) {
+  const key = flow()?.key, current = updateInfo
+  if (!home || !key || !canUpdate || view !== '运行设置' || current?.pending) return
+  const req = {flow:key, action:'inspect'}
+  if (k !== 'inspect') {
+    if (!current || current.flow !== key || current.busy || current.error) return
+    if (k === 'undo') {
+      if (!current.prior) return
+      req.action = 'undo'
+    } else {
+      if (!current.token || !(k === 'all' || current.changes?.[k])) return
+      Object.assign(req, {action:'apply',group:k,token:current.token})
+    }
+    Object.assign(req, {version:current.version,rev:current.rev})
+  }
+  updateView({flow:key,pending:true})
+  command('hotUpdate', req)
+}
+
 function runtimes() {
+  updateInfo = null
   const s = store.settings
   form(
     '运行设置',
     `<div class="fine">使用本机 CLI 的登录状态。程序路径只保存在本机，请仅选择你信任的官方工具。</div>
  ${runtimeHealth ? `<div class="box" id="runtime-health" role="status">${runtimePanel(runtimeHealth)}</div>` : ''}
+ ${home && canUpdate && flow() ? `<div id="hot-update" role="status" class="box">${updatePanel(flow())}</div>` : ''}
  ${field('Codex 程序', 'codex', s.codex, 0, '留空自动查找，或填写 codex.exe 的完整路径')}
  <small>路径失效时自动查找新版 Codex。通过验证后，等团队空闲时保存。</small>
  ${canPickModel ? modelFields('本机', s) : field('Codex 模型（留空沿用本机设置）', 'codexModel', s.codexModel)}
@@ -1919,6 +1966,9 @@ function action(el) {
       $('#docs').value = ''
       updateDocuments()
       break
+    case 'hotUpdate':
+      hotAction(k)
+      break
     case 'runtime':
       runtimes()
       break
@@ -2463,6 +2513,10 @@ function sync(event) {
       if (!home) turnNav.refreshBookmarks(packet.jobId)
       return
     }
+    case 'hotUpdate':
+      if (home && packet.flow === flow()?.key) updateView(packet)
+      if (packet.applied) msg(packet.applied === 'undo' ? '已回退到上一版本' : '热更新完成，下次请求生效')
+      return
     case 'runtimeCheck':
       runtimeHealth = packet
       showRuntimeHealth()
@@ -2479,6 +2533,7 @@ function sync(event) {
       return
     case 'hello':
       restorable = packet.restorable || {}
+      canUpdate = !!packet.hotUpdate
       canGrantGlobal = !!packet.globalAccess
       canSwitchAccess = !!packet.accessSwitch
       canDeleteNode = !!packet.deleteNode

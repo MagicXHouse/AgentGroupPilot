@@ -41,6 +41,37 @@ function fixture(wid = 'main') {
   return { run, posts, overlay, root }
 }
 
+test('hot update is explicitly scoped, keeps settings untouched and can roll back once', () => {
+  const { run, posts, overlay } = fixture()
+  run("runtimes()")
+  assert.doesNotMatch(overlay.innerHTML,/hot-update/)
+  run("canUpdate=true; runtimes()")
+  assert.match(overlay.innerHTML,/检查改动/)
+  const n=posts.length
+  run("action({dataset:{act:'hotUpdate',k:'inspect'}})")
+  assert.deepEqual(posts.at(-1), {op:'pilot',cmd:'hotUpdate',flow:'team',action:'inspect'})
+  run("hotAction('inspect')")
+  assert.equal(posts.length,n+1)
+  const panel=run(`const reply={kind:'hotUpdate',target:'main',flow:'team',rev:7,version:'abc',token:'checked',
+      changes:{flow:['workflow.py'],desk:['foreman.py'],wecom:['wecom.py']},restart:['engine.py']}
+    sync({data:reply})
+    updatePanel(flow(),updateInfo)`)
+  assert.match(panel,/全部更新/)
+  assert.match(panel,/狗腿子/)
+  assert.match(panel,/engine\.py/)
+  run("hotAction('desk')")
+  assert.deepEqual(posts.at(-1), {op:'pilot',cmd:'hotUpdate',flow:'team',action:'apply',
+    group:'desk',token:'checked',rev:7,version:'abc'})
+  run("sync({data:{...reply,applied:'apply',version:'def',prior:'abc'}}); hotAction('undo')")
+  assert.deepEqual(posts.at(-1), {op:'pilot',cmd:'hotUpdate',flow:'team',action:'undo',rev:7,version:'def'})
+  run("sync({data:{...reply,busy:'工作中'}}); hotAction('flow')")
+  assert.equal(posts.length,n+3)
+  assert.doesNotMatch(run('updatePanel(flow(),updateInfo)'),/全部更新/)
+  run("sync({data:{...reply,flow:'another'}}); hotAction('flow')")
+  assert.equal(posts.length,n+3)
+  assert.equal(run("revision"),7)
+})
+
 test('workflow actions target this board only and require confirmation to stop', () => {
   const { run, posts, overlay } = fixture()
   assert.equal(run('flowControls(flow())'), '')

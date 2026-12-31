@@ -1818,6 +1818,25 @@ small,
 [data-health='failed']::after {
   background: #dc6316;
 }
+#hot-update {
+  display: grid;
+  gap: 8px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#hot-update .spread {
+  gap: 10px;
+  min-width: 0;
+}
+#hot-update .update-row {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+#hot-update .update-row small {
+  display: block;
+}
+#hot-update .update-done { color: #04725c; }
+#hot-update .update-warn { color: #884814; }
 #runtime-health {
   display: grid;
   gap: 6px;
