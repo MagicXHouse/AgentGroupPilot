@@ -694,7 +694,7 @@ class ProtocolTests(unittest.TestCase):
             if field in ('status', 'error'):
                 self.assertNotIn('thread/fork', dict(calls))
 
-    def test_codex_ignores_commentary_and_foreign_turn(self):
+    def test_codex_separates_progress_from_answer_and_ignores_foreign_events(self):
         class Peer:
             def call(self, method, params, **kwargs):
                 return {'thread': {'id': 's'}, 'turn': {'id': 't'}, 'cwd': '.', 'sandbox': {'type': 'readOnly'},
@@ -704,15 +704,24 @@ class ProtocolTests(unittest.TestCase):
                 yield dict(method='account/rateLimits/updated', params=dict(rateLimits={'limitId': 'codex'}))
                 for turn in ('t', 'foreign'):
                     yield dict(method='model/rerouted', params=dict(threadId='s', turnId=turn, toModel=turn+'-model'))
-                for turn, phase in [('t', 'final_answer'), ('foreign', None), ('t', 'commentary')]:
+                for turn, phase in [('t', 'final_answer'), ('foreign', 'commentary'), ('t', 'commentary')]:
                     yield dict(method='item/completed', params=dict(threadId='s', turnId=turn,
                                item=dict(type='agentMessage', text=str(phase), phase=phase)))
+                for sid, turn, status in [('other', 't', 'completed'), ('s', 'foreign', 'completed'),
+                                          ('s', 't', 'failed'), ('s', 't', 'completed')]:
+                    yield dict(method='item/completed', params=dict(threadId=sid, turnId=turn,
+                               item=dict(type='fileChange', status=status,
+                                         changes=[dict(path='file.cpp', diff='private contents')])))
+                yield dict(method='item/completed', params=dict(threadId='s', turnId='t',
+                           item=dict(type='reasoning', text='private')))
                 yield dict(method='turn/completed',
                            params=dict(threadId='s', turn=dict(id='t', status='completed')))
-        models, limits = [], []
+        models, limits, points = [], [], []
         result = runtimes.codex(Peer(), '.', 'read-only', 'requested', 's', 'test',
-                                lambda *a: models.append(a), print, on_limits=limits.append)
+                                lambda *a: models.append(a), print, on_limits=limits.append,
+                                on_checkpoint=lambda *args: points.append(args))
         self.assertEqual(result, 'final_answer')
+        self.assertEqual(points, [('progress', 'commentary'), ('files', 'file.cpp')])
         self.assertEqual(limits, [{'limitId': 'codex'}])
         self.assertEqual(models[1:], [('s', 't', 'reported', 'xhigh'), ('s', 't', 't-model', 'xhigh')])
 

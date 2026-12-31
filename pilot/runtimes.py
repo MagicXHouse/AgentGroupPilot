@@ -280,7 +280,8 @@ def fork_idle_thread(peer, options, previous_turn):
 
 
 def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on_limits=None,
-          previous_turn=None, allow_fork=True, reasoning=''):
+          previous_turn=None, on_usage=None, allow_fork=True, reasoning='', on_activity=None,
+          on_checkpoint=None):
     options = dict(cwd=cwd, sandbox=mode, approvalPolicy='never')
     if model:
         options['model'] = model
@@ -332,6 +333,7 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
     turn = peer.call('turn/start', request)['turn']['id']
     track(thread, turn, resolved, effort)
     answer = partial = ''
+    usage_total = None
     for packet in peer.events():
         method, data = packet.get('method'), packet.get('params') or {}
         if method == 'account/rateLimits/updated' and on_limits:
@@ -353,16 +355,45 @@ def codex(peer, cwd, mode, model, session, prompt, track, progress, roots=(), on
             return answer
         if data.get('turnId') != turn:
             continue
+        if on_activity and method in ('item/started','item/completed'):
+            item = data.get('item') or {}
+            kind = {'commandExecution':'本地命令','fileChange':'修改文件','webSearch':'检索资料',
+                    'imageView':'查看图片','mcpToolCall':'使用工具','dynamicToolCall':'使用工具',
+                    'imageGeneration':'生成图片'}.get(item.get('type'))
+            if kind:
+                state = ('开始' if method=='item/started' else
+                         '失败' if item.get('status') in ('failed','declined','cancelled') or
+                         item.get('exitCode') not in (None,0) else '结束')
+                # Send only categories. No commands, arguments, private output or reasoning.
+                on_activity(kind,state)
+        if method == 'thread/tokenUsage/updated' and on_usage:
+            usage = data.get('tokenUsage') or {}
+            total = (usage.get('total') or {}).get('totalTokens')
+            last = (usage.get('last') or {}).get('totalTokens')
+            if type(total) is int and type(last) is int and total >= last >= 0:
+                if usage_total is None or total > usage_total:
+                    on_usage(last if usage_total is None else total - usage_total)
+                    usage_total = total
+            continue
         if method == 'model/rerouted' and data.get('toModel'):
             track(thread, turn, data['toModel'], effort)
         if method == 'item/agentMessage/delta':
             partial += data['delta']
             progress(partial)
-        if method == 'item/completed' and data['item']['type'] == 'agentMessage':
+        if method == 'item/completed':
             item = data['item']
-            if item.get('phase') in ('final_answer', None):
-                answer = item['text']
-            partial = ''
+            if item['type'] == 'agentMessage':
+                if item.get('phase') in ('final_answer', None):
+                    answer = item['text']
+                elif on_checkpoint and item.get('phase') == 'commentary':
+                    on_checkpoint('progress', item.get('text') or partial)
+                partial = ''
+            elif on_checkpoint and item['type'] == 'fileChange' and item.get('status') == 'completed':
+                # Only record reported paths. Never include patch contents or tool output.
+                paths = [c['path'] for c in item.get('changes') or []
+                         if isinstance(c, dict) and isinstance(c.get('path'), str)]
+                if paths:
+                    on_checkpoint('files', '\n'.join(paths))
 
 
 def deepseek(peer, cwd, mode, model, session, prompt, track, progress):
@@ -454,8 +485,9 @@ def run(config, tool, cwd, writable, session, prompt, stop, track, progress):
             if binary != saved and config.get('on_codex_path'):
                 config['on_codex_path'](saved, binary)
             answer = codex(*params, roots=config.get('references', ()), on_limits=config.get('on_limits'),
-                           previous_turn=config.get('previous_turn'),
-                           allow_fork=config.get('allow_fork', True), reasoning=reasoning)
+                           previous_turn=config.get('previous_turn'), on_usage=config.get('on_usage'),
+                           allow_fork=config.get('allow_fork', True), reasoning=reasoning,
+                           on_activity=config.get('on_activity'), on_checkpoint=config.get('on_checkpoint'))
         else:
             answer = deepseek(*params)
         if not answer or not answer.strip():
