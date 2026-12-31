@@ -268,7 +268,9 @@ const selected = () => {
 const pages = (n, t = flow().task) => n.runs[n.share ? '*' : t]
 const current = (n, t) => pages(n, t).at(-1)
 
-const allows = (n, o) => n.teamId === o.teamId && n.id !== o.id && (n.lead || n.to.includes(o.id))
+const isDesk = (n) => n.observeTeam === true && !n.lead && n.perm === '只读'
+const allows = (n, o) => n.teamId === o.teamId && n.id !== o.id &&
+  (n.lead || (n.to.includes(o.id) && (!isDesk(n) || o.lead)))
 function seed() {
   for (const f of store.flows)
     for (const t of f.tasks)
@@ -358,7 +360,7 @@ function modelName({ model, effort }) {
     (_, version, first, rest) => 'GPT-' + version + ' ' + first.toUpperCase() + rest).replace(/^gpt-/i, 'GPT-')
   return effort ? name + ' · ' + effort : name
 }
-function sessionModel(r) {
+function sessionModel(r, n) {
   const job = sessionJobs(r)
     .reverse()
     .find((j) => j.provider || j.model)
@@ -370,7 +372,7 @@ function sessionModel(r) {
     return account.pending || busy(job) ? '正在确认模型' : '模型未记录'
   }
   const settings = store.settings
-  if (r.tool === 'DeepSeek') return '预设 ' + (settings.model || 'deepseek-v4-flash')
+  if (r.tool === 'DeepSeek') return '预设 ' + (n?.deepseekModel || settings.model || 'deepseek-v4-flash')
   if (settings.codexModel) return '预设 ' + modelName({ model: settings.codexModel })
   return account.model ? '默认 ' + modelName(account) : '跟随本机设置'
 }
@@ -507,7 +509,8 @@ function inspector(n) {
     updates = (failureText(j) || j?.answer || j?.text || r.note || taskOf().goal).slice(0, 300)
   return `<aside class="info">
  <div class="sectiontitle" style="margin-bottom:0"><h2>成员详情</h2>${btn('config', icon('settings', 15) + '配置', 'ghost compact', n.id)}</div>
- <div class="row">${av(n, 'lg')}<div class="grow"><div class="person ellipsis">${esc(n.name)}</div><div class="fine">${r.tool} · ${n.lead ? '工头' : '打工仔'}</div></div>${statusTag(n)}</div>
+ <div class="row">${av(n, 'lg')}<div class="grow"><div class="person ellipsis">${esc(n.name)}</div><div class="fine">${r.tool} · ${n.lead ? '工头' : isDesk(n) ? '只读联络员' : '打工仔'}</div></div>${statusTag(n)}</div>
+ ${isDesk(n) ? '<small>能看本任务全队进度。转达时打开允许协作，说「传话 具体命令」，只交给已授权的工头。</small>' : ''}
  <div class="bodycopy fine">${esc(n.job)}</div>
  ${btn('launch', icon(pos ? 'windows' : 'pop', 16) + (pos ? '定位独立窗口 · 屏 ' + (pos.screen + 1) : '打开独立窗口'), 'primary wide', n.id)}
  ${recoveryPanel(j)}${waitingFor(j, f.members)}
@@ -1515,6 +1518,9 @@ function configure(n = null) {
     `<div class="two">${field('成员名称', 'name', n?.name || '', 0, '例如 性能评委')}${select(n ? '新任务默认工具' : '运行工具', 'tool', n?.tool || tool, ['Codex', 'DeepSeek'])}</div>
  ${n ? `<div class="row fine">当前会话使用 ${tool}${btn('handoff', '换工具并交接', 'textlink', n.id)}</div>` : ''}
  ${canPickModel ? modelFields('运行设置', n) : ''}
+ <div id="deepseek-fields">${field('DeepSeek 模型', 'deepseekModel', n?.deepseekModel || '', 0, '留空跟随运行设置，如 deepseek-flash')}</div>
+ ${tick('observeTeam', '只读时可查看本任务全队状态和最近答复摘要（随提问发给模型）', !!n?.observeTeam)}
+ <small>普通成员开启后担任只读联络员。只勾选一位工头作为传话对象，查进度不会唤醒同事。</small>
  ${canPickModel && n && tool === 'Codex' && taskOf(f).codexByMember?.[n.id]
     ? '<small>本任务有单独的模型设置。可点成员详情中的模型名修改，或改回「跟随成员」。</small>' : ''}
  <div class="two">${select('身份', 'role', lead ? '工头' : '打工仔', ['工头', '打工仔'])}${select('会话范围', 'scope', (n?.share ?? lead) ? '跨任务共用' : '每个任务独立', ['跨任务共用', '每个任务独立'])}</div>
@@ -1567,6 +1573,8 @@ function configure(n = null) {
       const rec = {
         name: v.name,
         tool: v.tool,
+        deepseekModel: v.deepseekModel?.trim() || '',
+        observeTeam: !!v.observeTeam,
         ...(canPickModel ? { codexModel: v.codexModel, codexEffort: v.codexEffort } : {}),
         lead: v.role === '工头',
         share: v.scope === '跨任务共用',
@@ -1630,7 +1638,10 @@ function configure(n = null) {
   permission.onchange()
   if (canPickModel) {
     const toolSelect = $('[name=tool]', overlay)
-    toolSelect.onchange = () => { $('#model-fields', overlay).hidden = toolSelect.value !== 'Codex' }
+    toolSelect.onchange = () => {
+      $('#model-fields', overlay).hidden = toolSelect.value !== 'Codex'
+      $('#deepseek-fields', overlay).hidden = toolSelect.value !== 'DeepSeek'
+    }
     toolSelect.onchange()
   }
   const input = $('#docs')

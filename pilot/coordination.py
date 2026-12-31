@@ -21,6 +21,15 @@ def by_id(items, ident):
     raise ValueError('成员或任务已变更，请重新打开')
 
 
+def is_desk(node):
+    """An observing member is not a second lead. Reading gives no extra dispatch rights."""
+    return node.get('observeTeam') is True and not node['lead'] and node['perm'] == '只读'
+
+
+def desk_peers(flow, task, node):
+    return [m for m in flow['members'] if m.get('teamId') == task.get('teamId') and m['id'] != node['id']]
+
+
 def context(board, flow_id, task_id, node_id):
     flow = next(f for f in board['flows'] if f['key'] == flow_id)
     task = by_id(flow['tasks'], task_id)
@@ -30,6 +39,10 @@ def context(board, flow_id, task_id, node_id):
     run = node['runs']['*' if node['share'] else task_id][-1]
     peers = [m for m in members if m['id'] != node_id and
              (node['lead'] or m['id'] in node['to'])]
+    if is_desk(node):
+        peers = [m for m in peers if m['lead']]
+        if len(peers) != 1:
+            peers = []
     return flow, task, node, run, peers
 
 
@@ -123,7 +136,7 @@ def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True, d
     intro = {
         '工作流': flow['name'], '工作流目标': flow['goal'],
         '任务': task['name'], '任务编号': task['no'], '本次任务目标': task['goal'],
-        '你是': node['name'], '身份': '工头' if node['lead'] else '打工仔',
+        '你是': node['name'], '身份': '工头' if node['lead'] else '只读联络员' if is_desk(node) else '打工仔',
         '工作定位': node['job'], '工作目录': str(cwd), '权限': node['perm'],
         '交接摘要': run.get('note', ''), '必读资料': materials(cwd, node['docs']) if docs is None else docs,
     }
@@ -173,6 +186,12 @@ def build_prompt(ctx, cwd, source, text, auto, docs=None, *, facing_user=True, d
         instructions += '\n本轮请直接回答，不可转派。'
     if source == '协作回传':
         instructions += '\n以下是同事的独立反馈，请结合本次任务和原问题汇总，标明分歧和需要人做的决定。'
+    if is_desk(node):
+        if source == '协作回传':
+            instructions += '\n工头已经回复。你只能看到最多 180 字的答复摘要，不要推断省略的内容。'
+        else:
+            instructions += ('\n本轮没有转达，不得声称已通知或稍后会自动通知同事。'
+                             '如用户想转达，请提示开启允许协作后说「转告工头姓名，具体要求」。')
     if facing_user:
         if mobile:
             instructions += (

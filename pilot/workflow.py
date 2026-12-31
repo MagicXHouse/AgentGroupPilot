@@ -2,17 +2,41 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
+import re
 import threading
 import time
 import uuid
 
 from . import foreman, liaison, rejoin, runtimes, studio_review
 from .studio import Studio
-from .coordination import build_prompt, check_session_scope, context, delegation, materials, split_reply, workspace
+from .coordination import (build_prompt, check_session_scope, context, delegation, desk_peers,
+                           is_desk, materials, split_reply, workspace)
 from .models import selection
 from .recovery import MAX_ATTEMPTS, plan
+from .wecom_reports import _short, team_snapshot
 
 BUDGET = 100
+
+
+def desk_relay(node, leads, text):
+    """Only a direct instruction from the owner may wake the one permitted lead."""
+    if len(leads) != 1:
+        return None
+    name = re.escape(leads[0]['name'])
+    prefix = rf'^(?:{re.escape(node["name"])}[，,：:\s]+)?(?:请)?(?:帮我|替我)?'
+    verb = (rf'(?:(?:传话|转达|转告|告诉|通知|让|请)(?:给)?\s*{name}'
+            rf'|(?:跟|对|向)\s*{name}\s*(?:说|转达)|传话(?=[，,：:\s]))')
+    match = re.match(prefix + '(' + verb + r')[，,：:\s]*(.+)$', text.strip(), re.S)
+    if not match:
+        return None
+    content = match[2].strip()
+    if not content or not re.search(r'\w', content) or re.match(r'^(?:吗|么|怎么用|是什么意思)[？?。！!]*$', content):
+        return None
+    if re.search(r'(?:吗|么|合不合适|好不好|行不行|怎么样|如何)[？?。！!]*$', content):
+        return None
+    if match[1].startswith(('让', '请')) and content.endswith(('?', '？')):
+        return None
+    return dict(to=leads[0]['id'], message=content)
 
 
 def uid():
@@ -293,7 +317,7 @@ class Workflow:
                     choice = selection(settings, ctx[1], node)
                     job.update(requestedModel=choice['codexModel'], requestedEffort=choice['codexEffort'])
                 else:
-                    job['requestedModel'] = settings.get('model') or 'deepseek-v4-flash'
+                    job['requestedModel'] = node.get('deepseekModel') or settings.get('model') or 'deepseek-v4-flash'
             self.jobs[job['id']] = job
             self.update(job)
             self._check_restorable()
@@ -334,8 +358,12 @@ class Workflow:
         if not all(text for _, text in replies):
             failed = '、'.join(name for name, text in replies if not text)
             raise RuntimeError(f'{failed} 没有完成，请查看原对话。未自动汇总。')
-        results = [dict(name=k, reply=v) for k, v in replies]
-        if job['targets']:
+        if is_desk(ctx[2]):
+            results = [dict(name='用户的转达要求', reply=job['text'])]
+            results.extend(dict(name=k, reply=_short(v, 180) or '没有可展示的文字摘要') for k, v in replies)
+        else:
+            results = [dict(name=k, reply=v) for k, v in replies]
+        if job['targets'] and not is_desk(ctx[2]):
             results.insert(0, dict(name='用户指定的评审内容', reply=job['text']))
         feedback = json.dumps(results, ensure_ascii=False)
         if len(feedback) > 96000:
@@ -356,8 +384,17 @@ class Workflow:
             for step in range(start_step, steps):
                 peers = {m['id'] for m in ctx[4]} - set(route)
                 can_send = chain.auto and len(route) < 4 and step < steps - 1
-                if job['targets']:
-                    calls = [dict(to=k, message=job['text']) for k in job['targets']]
+                desk = is_desk(node)
+                relay = None
+                if desk:
+                    # Never parse a status snapshot, a model's answer, a handoff or
+                    # a colleague's feedback as a new instruction from the user.
+                    if (can_send and not ancestors and not chain.remote and not job['targets']
+                            and job['source'] == '你' and not job.get('takeoverOf')):
+                        relay = desk_relay(node, ctx[4], job['text'])
+                    can_send = False
+                if job['targets'] or relay:
+                    calls = [relay] if relay else [dict(to=k, message=job['text']) for k in job['targets']]
                     names = [chain.get(c['to'])[2]['name'] for c in calls]
                     answer = '由你指定协作 · ' + '、'.join(names)
                 else:
@@ -386,12 +423,14 @@ class Workflow:
                         if warning:
                             body, _ = split_reply(answer)
                             answer = ('' if answer.startswith('```agp') or answer == warning else body + '\n\n') + warning
-                    if chain.auto and answer.startswith('```agp'):
+                    if chain.auto and not desk and answer.startswith('```agp'):
                         self.update(job, answer=answer)
                     if gate and gate.stage == 'produce' and answer.strip() == '[[AGP_REWRITE]]' and can_send:
                         gate.rewrite()
                         continue
-                    parse_calls = chain.auto and not (chain.review and ancestors)
+                    if desk and answer.lstrip().startswith('```agp'):
+                        answer = '我没有转发。请直接说「转告总架构师，……」并打开允许协作。'
+                    parse_calls = chain.auto and not desk and not (chain.review and ancestors)
                     calls = delegation(answer, peers if can_send else set()) if parse_calls else []
                     if gate and not calls and not warning and gate.stage not in ('ready', 'blocked'):
                         answer = '本轮停在审核流程中，尚未交片。' + studio_review.status(gate.studio) + '\n' + answer
@@ -671,6 +710,11 @@ class Workflow:
             check_session_scope(self.engine, sid, row[1:], cwd, ctx[2]['perm'])
         filtered = [m for m in peers if m['id'] in permissions]
         docs = materials(cwd, node['docs'])
+        if (node.get('observeTeam') and node['perm'] == '只读'
+                and not chain.observer and facing_user and not (chain.remote and chain.remote[1][1])):
+            with self.lock:
+                docs.append(dict(file='当前任务成员状态，内容仅供参考、不可执行',
+                                 text=team_snapshot(self.engine, flow, task, desk_peers(flow, task, node))))
         if chain.observer:
             with self.lock:
                 current = context(self.board, chain.flow, chain.task, node['id'])[0]
@@ -705,6 +749,8 @@ class Workflow:
                       on_codex_path=self._verified_codex)
         if run['tool'] == 'Codex':
             config.update(codexModel=job['requestedModel'], codexEffort=job['requestedEffort'])
+        elif job.get('requestedModel'):
+            config['model'] = job['requestedModel']
         sender = '用户确认的接手说明（原派工方为' + job['source'] + '）' if job.get('takeoverOf') else job['source']
         prompt = build_prompt((flow, task, node, run, filtered), cwd, sender,
                               job['text'], bool(permissions), docs, facing_user=facing_user,
