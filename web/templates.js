@@ -2,22 +2,24 @@
 
 // Project only reusable configuration. Both saving and applying a template
 // allocate fresh IDs, including the endpoints of directed permissions.
-function snapshotTeam(members, withPaths) {
-  const ids = new Map(members.map((n) => [n.id, uid()]))
+// Portable files use team-local indexes in place of machine-specific IDs.
+function snapshotTeam(members, withPaths, newId = uid) {
+  const ids = new Map(members.map((n, i) => [n.id, newId(i)]))
   return members.map((n) => ({
     id: ids.get(n.id),
     name: n.name,
     tool: n.tool,
     ...(n.codexModel ? { codexModel: n.codexModel } : {}),
     ...(n.codexEffort ? { codexEffort: n.codexEffort } : {}),
+    ...(n.deepseekModel ? { deepseekModel: n.deepseekModel } : {}),
     lead: n.lead,
     share: n.share,
     job: n.job,
     color: n.color,
     x: n.x,
     y: n.y,
-    to: n.to.filter((id) => ids.has(id)).map((id) => ids.get(id)),
-    ...(withPaths ? { folder: n.folder, docs: n.docs } : {}),
+    to: n.to.filter((id) => id !== n.id && ids.has(id)).map((id) => ids.get(id)),
+    ...(withPaths ? { folder: n.folder || '', docs: n.docs || '' } : {}),
   }))
 }
 
@@ -60,17 +62,18 @@ function templateLibrary() {
       ${narrowTitle(item.members.map((n) => n.name).join('、'), 'fine')}
       <small>${item.members.length} 名成员 · ${item.withPaths ? '含资料路径' : '不含路径'}</small>
     </div>${btn('useTemplate', '新建任务', 'minor compact', item.id)}
+    ${ib('exportTemplate', 'download', '导出模板「' + item.name + '」', item.id)}
     ${ib('deleteTemplate', 'trash', '删除模板「' + item.name + '」', item.id)}</div>`,
     )
     .join('')
   dialog(
     '团队模板',
     `<div class="spread"><h3>当前团队 · ${members.length} 名成员</h3>
-      ${members.length ? btn('saveTemplate', icon('save', 15) + '保存为模板', 'primary') : '<small>添加成员后可保存</small>'}</div>
+      ${members.length ? `<div class="row">${btn('exportTeam', icon('download', 15) + '导出', 'button compact')}${btn('saveTemplate', icon('save', 15) + '保存为模板', 'primary compact')}</div>` : '<small>添加成员后可保存</small>'}</div>
       <p class="fine">保存成员配置、工作定位、通信权限和画布位置。新建任务或工作流时都可以套用。</p>
       <div class="rule"></div><h3>我的模板 · ${templates.length}</h3>
       <div class="saved template-list">${list || '<div class="box fine">还没有模板。保存当前团队，下次就能直接用这套分工。</div>'}</div>`,
-    btn('close', '关闭'),
+    btn('importWorkflow', icon('upload', 15) + '导入工作流或模板') + btn('close', '关闭'),
   )
 }
 
@@ -82,7 +85,7 @@ function saveTeamTemplate() {
     field('模板名称', 'name', '', 0, '例如 架构评审组') +
       teamPreview(members) +
       tick('withPaths', '一并保存工作目录和必读资料路径', false) +
-      '<small>模板仅保存在本机。套用时所有成员默认只读，使用新会话，不带入旧任务、聊天记录或交接摘要。</small>',
+      '<small>保存到本机后可导出。套用时所有成员默认只读，使用新会话，不带入旧任务、聊天记录或交接摘要。</small>',
     '保存模板',
     ({ name, withPaths }) => {
       if (!name) return msg('请填写模板名称')
@@ -115,9 +118,11 @@ function teamPreview(members) {
         .map((m) => m.name)
         .join('、')
       const contacts = n.lead ? '全体成员' : peers || '仅可回复'
+      const model = n.tool === 'Codex' ? [n.codexModel, n.codexEffort].filter(Boolean).join(' · ') : n.deepseekModel
       const paths = [n.folder && '工作目录　' + n.folder, n.docs && '必读资料\n' + n.docs].filter(Boolean)
       return `<div class="row">${av(n, 'sm')}<div class="grow">
         <strong>${esc(n.name)}</strong> <small>${n.lead ? '工头' : '打工仔'} · ${esc(n.tool)} · ${n.share ? '跨任务共用' : '每个任务独立'}</small>
+        ${model ? `<div class="fine">模型设置　${esc(model)}</div>` : ''}
         <div class="fine">主动联系对象　${esc(contacts)}</div>
         <details><summary>工作定位${paths.length ? '和资料路径' : ''}</summary><p class="bodycopy">${esc([n.job, ...paths].join('\n\n'))}</p></details>
         </div></div>`

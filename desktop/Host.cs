@@ -152,6 +152,7 @@ partial class Stage
         public string op { get; set; }
         public string id { get; set; }
         public string caption { get; set; }
+        public string contents { get; set; }
         public string[] paths { get; set; }
         public string folder { get; set; }
         public string token { get; set; }
@@ -319,7 +320,8 @@ partial class Stage
         if (closing)
             return;
         var info = json.Serialize(
-            new { screens = Screens.Select((m, i) => new { index = i, device = m.DeviceName, w = m.WorkingArea.Width,
+            new { workflowFiles = true,
+                  screens = Screens.Select((m, i) => new { index = i, device = m.DeviceName, w = m.WorkingArea.Width,
                                                            h = m.WorkingArea.Height }),
                   slots = panes.Values.Select(v => v.Current()).ToArray() });
         foreach (var p in panes.Values.Where(p => p.ready).ToArray())
@@ -362,6 +364,73 @@ partial class Stage
                     new { kind = "documents", token = cmd.token, paths = picker.FileNames }));
         }
     }
+    const int WorkflowFileLimit = 4 * 1024 * 1024;
+    static readonly Encoding WorkflowEncoding = new UTF8Encoding(false, true);
+
+    static string ReadWorkflowFile(string path)
+    {
+        using (var stream = File.OpenRead(path))
+        {
+            if (stream.Length > WorkflowFileLimit)
+                throw new InvalidDataException("文件超过 4 MB，请单独导出团队模板。");
+            using (var reader = new StreamReader(stream, WorkflowEncoding, false))
+                return reader.ReadToEnd();
+        }
+    }
+
+    static void WriteWorkflowFile(string path, string contents)
+    {
+        if (!String.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("请保存为 .json 文件。");
+        if (WorkflowEncoding.GetByteCount(contents) > WorkflowFileLimit)
+            throw new InvalidDataException("文件超过 4 MB，请单独导出团队模板。");
+        var temp = Path.Combine(Path.GetDirectoryName(path), Path.GetRandomFileName());
+        using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write))
+        {
+            try
+            {
+                using (var writer = new StreamWriter(stream, WorkflowEncoding))
+                    writer.Write(contents);
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
+            }
+            finally { File.Delete(temp); }
+        }
+    }
+
+    static void PickWorkflowFile(Pane src, Cmd cmd)
+    {
+        const string filter = "AgentGroupPilot 工作流或团队模板 (*.json)|*.json";
+        string contents = null, error = null;
+        try
+        {
+            if (cmd.op == "exportWorkflow")
+            {
+                var name = new string((cmd.caption ?? "").Take(64)
+                    .Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray());
+                using (var save = new SaveFileDialog { Filter = filter, DefaultExt = "json", RestoreDirectory = true,
+                           OverwritePrompt = true, FileName = "AgentGroupPilot-" + name + ".agp.json" })
+                {
+                    if (save.ShowDialog(src) != DialogResult.OK) return;
+                    WriteWorkflowFile(save.FileName, cmd.contents);
+                }
+            }
+            else
+            {
+                using (var open = new OpenFileDialog { Filter = filter, RestoreDirectory = true })
+                {
+                    if (open.ShowDialog(src) != DialogResult.OK) return;
+                    contents = ReadWorkflowFile(open.FileName);
+                }
+            }
+        }
+        catch (DecoderFallbackException) { error = "请选择 UTF-8 编码的工作流或模板文件。"; }
+        catch (Exception err) { error = err.Message; }
+        if (!src.IsDisposed && !closing)
+            src.web.CoreWebView2.PostWebMessageAsJson(json.Serialize(
+                new { kind = "workflowFile", op = cmd.op, contents, error }));
+    }
+
     static void HandleCmd(Pane src, Cmd cmd)
     {
         switch (cmd.op)
@@ -391,6 +460,11 @@ partial class Stage
                 try { PickDocuments(src, cmd); }
                 catch (Exception err) { Fail(err); }
             }));
+            break;
+        case "importWorkflow":
+        case "exportWorkflow":
+            if (src == main)
+                src.BeginInvoke(new Action(() => PickWorkflowFile(src, cmd)));
             break;
         case "caption":
             src.Text = cmd.caption + "  ·  AgentGroupPilot";

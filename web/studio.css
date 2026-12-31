@@ -1979,12 +1979,22 @@ small,
   display: grid;
   grid-template-columns: minmax(0, 1fr);
 }
+.portable-preview {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.portable-preview .team-preview {
+  margin-top: 8px;
+}
+.portable-preview summary,
 .team-preview summary {
   cursor: pointer;
   margin-top: 4px;
   color: var(--action);
   font-size: 12px;
 }
+.portable-preview .bodycopy,
 .team-preview .bodycopy {
   font-size: 13px;
   margin-top: 4px;

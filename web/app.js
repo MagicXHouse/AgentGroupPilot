@@ -1,5 +1,7 @@
 'use strict'
 Object.assign(paths, {
+  download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+  upload: 'M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5',
   pauseFlow: 'M8 5v14M16 5v14',
   resumeFlow: 'M6 4l13 8-13 8Z',
   stopFlow: 'M5 5h14v14H5z',
@@ -547,7 +549,7 @@ function canvas() {
     t = taskOf(),
     history = logs()
   root.innerHTML = `<div class="work">${rail()}<section class="desk">
- <header class="bar"><div class="grow"><div class="row"><h1 class="ellipsis">${esc(t.name)}</h1><span class="code">${t.no}</span>${ib('edittask', 'pen', '查看或编辑任务目标')}</div><div class="intro">${narrowTitle(t.goal)}</div></div>
+ <header class="bar"><div class="grow"><div class="row"><h1 class="ellipsis">${esc(t.name)}</h1><span class="code">${esc(t.no)}</span>${ib('edittask', 'pen', '查看或编辑任务目标')}</div><div class="intro">${narrowTitle(t.goal)}</div></div>
  <div class="tools">${btn('runtime', icon('settings', 16) + '<span class="optxt">运行设置</span>', 'button', '', '运行设置')}<div class="divider widebar"></div>${btn('layout', icon('screen2', 17) + '<span>布局管理</span>', 'button')}${btn('tile', icon('tiles', 16) + (hw.screens.length > 1 ? '双屏平铺' : '一键平铺'), 'primary')}</div></header>
  <div class="body"><div class="middle"><section class="area">
  <div class="toolrow"><div class="row"><h3>协作画布</h3><span class="mut">${members.length} 名成员</span></div><div class="row gap6">
@@ -1011,7 +1013,7 @@ function render() {
     if (!store.flows.length) {
       root.innerHTML = `<div class="welcome">${mark}<h2>新建一个工作流</h2>
         <p class="fine">先写下目标，再添加一起工作的 AI。</p>
-        <div class="row">${btn('newflow', icon('plus', 16) + '新建工作流', 'primary')}${btn('runtime', '运行设置')}</div></div>`
+        <div class="row">${btn('newflow', icon('plus', 16) + '新建工作流', 'primary')}${btn('importWorkflow', icon('upload', 16) + '导入工作流或模板')}${btn('runtime', '运行设置')}</div></div>`
       return
     }
     const y = $('.rail')?.scrollTop || 0,
@@ -1143,7 +1145,7 @@ function layoutDialog(l = snapshot()) {
        if (!n) return ''
        let label =
          x.id === 'main' ? '主窗口' : v.follow ? '跟随画布' : taskOf(flow(v.flow), v.task)?.no + ' · 固定'
-       return `<button class="tile ${l.mark === x.id ? 'marked' : ''}" style="${tone(n)};${rectStyle(x.r)}" data-act="exchange" data-k="${x.id}" title="${esc(n.name)} · ${label}">${icon(colors(n)[3], 19)}<span>${esc(n.name)}</span><em>${esc(label)}</em></button>`
+       return `<button class="tile ${l.mark === x.id ? 'marked' : ''}" style="${tone(n)};${rectStyle(x.r)}" data-act="exchange" data-k="${x.id}" title="${esc(n.name)} · ${esc(label)}">${icon(colors(n)[3], 19)}<span>${esc(n.name)}</span><em>${esc(label)}</em></button>`
      })
      .join('') || '<div style="height:100%;display:grid;place-items:center;color:#8d9ab1">无窗口</div>'
  }</div><div class="stand"></div><div class="base"></div></div>`
@@ -1921,6 +1923,12 @@ function action(el) {
     case 'templates':
       templateLibrary()
       break
+    case 'exportWorkflow':
+    case 'exportTeam':
+    case 'exportTemplate':
+    case 'importWorkflow':
+      portableDialog(a, k)
+      break
     case 'saveTemplate':
       saveTeamTemplate()
       break
@@ -2100,6 +2108,8 @@ function action(el) {
           '<div class="rule"></div>' +
           opt('editflow', '编辑工作流目标', '', '', false, 'pen') +
           opt('newflow', '新建工作流', '', '', false, 'plus') +
+          opt('exportWorkflow', '导出当前工作流…', '', '', false, 'download') +
+          opt('importWorkflow', '导入工作流或模板…', '', '', false, 'upload') +
           '<div class="rule"></div>' +
           btn('deleteFlow', icon('trash', 16) + '删除当前工作流…', 'opt remove-flow'),
       )
@@ -2514,6 +2524,9 @@ function sync(event) {
     return
   }
   switch (packet.kind) {
+    case 'workflowFile':
+      if (home) receiveWorkflowFile(packet)
+      return
     case 'bookmark': {
       const job = records.find((j) => j.id === packet.jobId)
       if (job) job.bookmarked = packet.value
@@ -2620,6 +2633,7 @@ function sync(event) {
       }
       break
     case 'board':
+      if (home) confirmPortableSave(packet)
       if (packet.dshRoots && packet.rev >= revision) dshRoots = packet.dshRoots
       if (packet.rev <= revision && store) return
       if (packet.takeover) delete restorable[packet.takeover]
@@ -2650,6 +2664,7 @@ function sync(event) {
       }
       break
     case 'reset':
+      pendingImport = null
       store = packet.board
       revision = packet.rev
       dismissModal()
