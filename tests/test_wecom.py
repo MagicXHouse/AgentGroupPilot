@@ -85,6 +85,81 @@ class BridgeTests(unittest.TestCase):
             self.assertFalse(th.is_alive())
         return list(self.engine.jobs.values())
 
+    def test_alarm_drill_is_local_private_and_opt_in(self):
+        self.pair()
+        self.receive('测试报警')
+        self.assertIn('开启异常报警', self.out[-1][1])
+        self.action('alerts', alerts=True)
+        self.assertTrue(self.engine.wecom.snapshot()['alerts'])
+        self.out.clear()
+        self.receive('测试报警', owner='stranger')
+        self.receive('测试报警', group='g')
+        self.assertFalse(self.out)
+        self.receive('测试报警')
+        self.action('testAlert')
+        self.assertEqual(len(self.out), 2)
+        for dest, text in self.out:
+            self.assertEqual(dest, ('me',False))
+            self.assertIn('报警演练', text)
+        self.assertFalse(self.prompts or self.engine.jobs)
+
+    def test_private_alarm_survives_model_denial_without_resending(self):
+        self.pair()
+        self.action('alerts', alerts=True)
+        self.action('notify', notify=False)
+        self.answer = Mock(side_effect=RuntimeError('flagged for cybersecurity risk 503 PRIVATE_ERROR'))
+        self.receive('PRIVATE_PROMPT')
+        jobs = self.finish()
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(jobs[0]['status'], 'failed')
+        self.assertEqual(len(self.out), 2)  # acknowledgement and one alert
+        self.assertEqual(self.out[-1][0], ('me',False))
+        self.assertIn('安全检查', self.out[-1][1])
+        self.assertNotIn('PRIVATE', str(self.out))
+
+    def test_alert_while_child_is_blocked_and_recovery_after_confirmed_retry(self):
+        self.pair()
+        self.action('alerts', alerts=True)
+        arrived = threading.Event()
+        def send(dest, text):
+            self.out.append((dest, text))
+            if '任务异常' in text:
+                arrived.set()
+        self.engine.wecom.link.post = send
+        self.answer = Mock(side_effect=['```agp\n{"send":[{"to":"1","message":"核查"}]}\n```',
+                                        ValueError('PRIVATE_ERROR'), '完成', '汇总'])
+        self.receive('请核查')
+        self.assertTrue(arrived.wait(3))
+        with self.engine.lock:
+            child = next(j for j in self.engine.jobs.values() if j['status']=='blocked')
+            self.assertTrue(self.engine.active)
+            self.assertIn('市场猎手', self.out[-1][1])
+            self.assertNotIn('PRIVATE', str(self.out))
+            self.engine.handle(dict(window='main',cmd='retryNow',jobId=child['id'],
+                                    status='blocked',attempt=child['attempt'],confirmed=True))
+        self.finish()
+        self.assertEqual(sum('已恢复' in text for _,text in self.out),1)
+        self.assertEqual(self.answer.call_count,4)
+
+    def test_alarm_dedup_scope_and_revocation(self):
+        self.pair()
+        self.action('alerts', alerts=True)
+        w = self.engine.wecom
+        chain = SimpleNamespace(remote=None, stop=threading.Event())
+        job = dict(node='0', sid='0*', flow='side', task='a', status='retrying',
+                   retryReason='网络或运行服务暂时不可用', checkpoints=[{'text':'PRIVATE'}])
+        for changes in (dict(flow='work'),dict(task='b'),dict(sid='elsewhere')):
+            w.job_status(chain, dict(job,**changes))
+        self.assertFalse(self.out)
+        w.job_status(chain, job)
+        w.job_status(chain, job)
+        self.assertEqual(len(self.out),1)
+        self.assertNotIn('PRIVATE', str(self.out))
+        self.action('pause')
+        self.action('resume')
+        w.job_status(chain, dict(job,status='blocked'))
+        self.assertEqual(len(self.out),1)
+
     def test_deepseek_member_override_does_not_change_other_members(self):
         self.pair()
         b = self.engine.board

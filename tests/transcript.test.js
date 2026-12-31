@@ -90,6 +90,8 @@ test('WeCom shows the pinned scope and pairing state without saving credentials 
   assert.match(result.pairing, /实验 &lt;A&gt;/)
   assert.doesNotMatch(result.pairing, /其他工作/)
   assert.match(result.online, /绑定本群/)
+  assert.match(result.online, /开启报警/)
+  assert.match(result.online, /异常报警.*仅配对人私聊/)
   assert.match(result.online, /团队看板.*进度 成员名.*工作日志.*今日战报/)
   assert.doesNotMatch(result.online, /12345678|name="secret"/)
   assert.doesNotMatch(result.board, /12345678|secret/)
