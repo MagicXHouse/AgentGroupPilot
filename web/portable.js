@@ -11,6 +11,10 @@ function portableFile(source, workflow, withPaths) {
     teams: teams.map((members) => snapshotTeam(members, withPaths, (i) => i)),
   }
   if (workflow) {
+    // A file may request a desk, but cannot grant access to other sessions.
+    teams.forEach((members, i) => members.forEach((n, j) => {
+      if (isDesk(n)) file.teams[i][j].requestDesk = true
+    }))
     file.goal = source.goal
     file.currentTask = source.tasks.findIndex((t) => t.id === source.task)
     file.tasks = source.tasks.map((t) => {
@@ -73,6 +77,11 @@ function readPortable(text) {
         folder: string(n.folder === undefined ? '' : n.folder, 1024),
         docs: string(n.docs === undefined ? '' : n.docs, 256 * 1024),
       }
+      if (file.kind === 'workflow' && !member.lead && n.requestDesk === true) {
+        check(member.to.length === 1 && team[member.to[0]]?.lead === true,
+          '只读联络员只能指定一位工头作为传话对象。')
+        member.requestDesk = true
+      }
       check(!names.has(member.name), '同一团队里有重名成员。')
       names.add(member.name)
       if (member.folder || member.docs) result.withPaths = true
@@ -108,12 +117,15 @@ function readPortable(text) {
   return result
 }
 
-function createPortableCopy(file, name, withPaths) {
+function createPortableCopy(file, name, withPaths, allowDesk = false) {
   if (file.kind === 'team') {
     return { id: uid(), name, withPaths, members: snapshotTeam(file.teams[0], withPaths) }
   }
   const groups = file.teams.map(() => uid())
   const teams = file.teams.map((members, i) => instantiateTeam({ members, withPaths }, groups[i]))
+  if (allowDesk === true) file.teams.forEach((members, i) => members.forEach((n, j) => {
+    if (n.requestDesk && !n.lead) teams[i][j].observeTeam = true
+  }))
   const tasks = file.tasks.map(({ no, name, goal, team, overrides }) => {
     const t = { id: uid(), no, name, goal, teamId: groups[team] }
     if (overrides.length) {
@@ -184,6 +196,7 @@ function receiveWorkflowFile(packet) {
   let file
   try { file = readPortable(packet.contents) } catch (err) { return msg(err.message) }
   const workflow = file.kind === 'workflow'
+  const desks = file.teams.flat().filter((n) => n.requestDesk)
   const exists = (name) => (workflow ? store.flows : store.teamTemplates || []).some((item) => item.name === name)
   // Respect the input's UTF-16 maxlength without splitting an emoji.
   const base = (limit) => file.name.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
@@ -197,13 +210,15 @@ function receiveWorkflowFile(packet) {
     field(workflow ? '新工作流名称' : '新模板名称', 'name', name) +
       '<p class="fine">请先核对来源、目标和工作定位。成员使用全新会话，默认只读，导入后不会自动执行任务。</p>' +
       portablePreview(file) +
+      (desks.length ? tick('allowDesk', '启用只读联络员（' + desks.map((n) => n.name).join('、') +
+        '），允许将本任务成员状态和最近答复摘要交给联络员的模型，且仅向指定工头传话', false) : '') +
       (file.withPaths ? tick('withPaths', '我已核对本机路径，保留工作目录和必读资料路径', false) +
         '<small>默认清空路径。保留后，必读文件可能在发送消息时交给模型。</small>' :
         '<small>文件不含目录和资料路径，可在成员配置里补充。</small>'),
     workflow ? '新建工作流' : '加入团队模板',
-    ({ name, withPaths }) => {
+    ({ name, withPaths, allowDesk }) => {
       if (!name || exists(name)) return msg('请填写未使用的名称')
-      const item = createPortableCopy(file, name, file.withPaths && !!withPaths)
+      const item = createPortableCopy(file, name, file.withPaths && !!withPaths, allowDesk)
       if (workflow) {
         store.flows.push(item)
         store.work = item.key

@@ -89,6 +89,21 @@ test('round trip keeps shared and separate teams, directed contacts, positions a
   assert.match(notice.textContent, /已导入/)
 })
 
+test('a portable desk keeps its only contact and asks for observation access on import', () => {
+  const { run, overlay } = fixture()
+  run(`Object.assign(reviewer, {observeTeam:true,perm:'只读',to:[chief.id],name:'狗腿子'})
+    const data = packed()
+    receive(data)`)
+  assert.match(overlay.innerHTML, /启用只读联络员/)
+  assert.doesNotMatch(overlay.innerHTML, /name="allowDesk" checked/)
+  const imported = run(`[false,true].map(consent => {
+    const f=createPortableCopy(readPortable(data),'desk',false,consent)
+    const n=f.members.find(m=>m.name==='狗腿子')
+    return [isDesk(n),n.perm,n.to.length,n.to[0]===f.members.find(m=>m.teamId===n.teamId && m.lead).id]
+  })`)
+  assert.deepEqual(structuredClone(imported),[[false,'只读',1,true],[true,'只读',1,true]])
+})
+
 test('template files work without an active workflow, paths require opt-in on both sides', () => {
   const { run, posts, overlay } = fixture()
   run("click('exportTeam'); sheet({name:'当前团队'})")
