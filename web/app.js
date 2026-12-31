@@ -66,6 +66,7 @@ const command = (cmd, content = {}) => post('pilot', { cmd, ...content })
 let store = null,
   revision = 0,
   records = [],
+  restorable = {},
   defaults = {},
   account = {},
   turnBudget,
@@ -90,8 +91,12 @@ const jobStates = {
   unknown: ['待核对', 'warn'],
 }
 const recovering = (j) => j && ['retrying', 'blocked'].includes(j.status)
+const canTakeover = (j) => !!j && !j.replacedBy && (j.status === 'blocked' && j.canTakeover ||
+  !!restorable[j.id] && ['unknown', 'stopped'].includes(j.status))
 const busy = (j) => j && (recovering(j) || ['running', 'waiting', 'paused', 'stopping'].includes(j.status))
 const jobState = (j) =>
+  j.replacedBy ? ['已交接', 'dim'] :
+  restorable[j.id] && canTakeover(j) ? ['可恢复', 'warn'] :
   j.needsReply && j.status === 'done' ? ['待你回复', 'attention'] :
     j.status === 'failed' && j.retryReason ? ['待人工处理', 'warn'] : jobStates[j.status]
 const sessionJobs = (r, t) => records.filter((j) => j.sid === r.sid && (!t || j.task === t))
@@ -371,7 +376,8 @@ function flowControls(f) {
   const status = stopping ? '正在停止' : paused
     ? finishing ? '暂停中 · 等本轮完成' : '已暂停'
     : mode === 'stopped' ? '已停止' : jobs.some((j) => j.status === 'blocked') ? '待人工处理'
-    : jobs.some(recovering) ? '等待重试' : groups ? '运行中' : '就绪'
+    : jobs.some(recovering) ? '等待重试' : groups ? '运行中'
+    : records.some((j) => j.flow === f.key && canTakeover(j)) ? '有协作可恢复' : '就绪'
   const desc = paused ? '继续未完成的派工、汇总和交接' : '让本轮完成，暂停此工作流的后续派工、汇总和交接'
   const act = paused ? 'resumeFlow' : 'pauseFlow'
   return `<section class="flow-controls ${mode}" aria-label="工作流控制">
@@ -695,19 +701,61 @@ function retryClock(job) {
   if (bridge && !countdownTimer) countdownTimer = setTimeout(tickCountdown, 1000)
   return `<span data-retry-at="${esc(job.retryAt)}">${countdown(job.retryAt - Date.now() / 1000)}</span>`
 }
+function offerTakeover(jobId) {
+  const job = records.find((j) => j.id === jobId)
+  if (!canTakeover(job)) return msg('本轮状态已变化，请查看最新进展')
+  const f = flow(job.flow), n = person(job.node, f), t = taskOf(f, job.task)
+  if (flowPaused(f)) return msg('请先继续工作流再接手')
+  if (!n || !t || current(n, t.id).sid !== job.sid) return msg('会话已变化，请核对最新记录')
+  const path = restorable[jobId] || records.filter((j) => j.chain === job.chain && j.status === 'waiting')
+    .map((j) => j.node).reverse()
+  const names = [n.id, ...path].map((k) => person(k, f)?.name).join(' → ')
+  const rev = revision
+  const review = needsScopeReview(job)
+  form('新会话接手 · ' + n.name,
+    `<div class="box"><strong>${esc(t.name)}</strong>
+      <div class="remark">${esc(names)}</div>
+      <div class="fine">${restorable[jobId] ? '确认后恢复原协作的等待关系。' : '上游继续等待。'}已完成的回复会保留，收到结果后继续汇总。</div></div>
+    <div class="fine">${esc(job.tool)} · ${esc(n.perm)} · ${n.share ? '此成员跨任务共用会话' : '仅此任务'}。保留职责、工作目录、必读资料和连线。旧会话只读归档，不传入历史对话或其他评委的答复。</div>
+    <details><summary>查看原派工和失败原因</summary>
+      <div class="remark">${esc(job.text)}</div><div class="err">${esc(job.retryLog?.at(-1)?.error || job.error)}</div>
+    </details>
+    ${savedProgress(job)}
+    ${handoffField(handoffDraft({ f, n, t }, job))}
+    <small>${esc(job.retryReason)}。仅发送你确认的新说明，仍执行原有安全检查。</small>
+    ${review ? tick('confirmed', '我已核对范围。草稿仅盘点已有成果，未带入被拦截的请求。', false) : ''}`,
+    '确认接手并继续', (v) => {
+      if (!v.note?.trim()) return msg('请填写工作说明')
+      if (review && !v.confirmed) return msg('请核对任务范围并勾选确认')
+      const latest = records.find((j) => j.id === jobId)
+      if (rev !== revision || !canTakeover(latest) || latest.sid !== job.sid ||
+          latest.attempt !== job.attempt || latest.status !== job.status)
+        return msg('协作状态已变化，请重新核对')
+      command('takeover', { jobId, rev, sid: job.sid, status: job.status, attempt: job.attempt,
+        note: v.note.trim(), confirmed: true })
+    })
+}
 function recoveryPanel(job, detail = false) {
-  if (!recovering(job)) return ''
+  if (!recovering(job) && !canTakeover(job)) return ''
   const timed = job.status === 'retrying'
   const paused = job.retryLeft != null || flowModes?.[job.flow] === 'paused'
   const key = [job.id, job.status, job.attempt].join(':')
-  const label = timed ? `等待重试 · 第 ${job.attempt + 1}/3 次 · ${retryClock(job)}` : '待人工处理'
+  const label = timed ? `等待重试 · 第 ${job.attempt + 1}/3 次 · ${retryClock(job)}`
+    : restorable[job.id] ? '原协作可恢复' : '待人工处理'
   return `<div class="failed-message recovery">
     <strong>${label}</strong><div>${esc(job.retryReason)}</div>
-    <div class="row">${paused ? '请先继续工作流' : btn('retryNow', timed ? '立即重试' : '核对后重试', 'button compact', key)}
+    ${!detail && job.checkpoints?.length ? `<small>进度已保存 · ${stamp(job.checkpoints.at(-1))}</small>` : ''}
+    <div class="row">${paused ? '请先继续工作流' : canTakeover(job) ? btn('takeover', '新会话接手', 'primary compact', job.id) : ''}
+    ${!paused && recovering(job) ? btn('retryNow', timed ? '立即重试' : '核对后重试', 'button compact', key) : ''}
     ${timed ? btn('cancelRetry', '取消重试', 'textlink compact', key) : ''}
     ${detail ? '' : btn('record', '详情', 'textlink compact', job.id)}</div></div>`
 }
 function waitingFor(job, members) {
+  if (job && ['unknown', 'stopped'].includes(job.status)) {
+    const leaf = records.find((j) => j.chain === job.chain && restorable[j.id]?.includes(job.node) && canTakeover(j))
+    if (leaf) return `<div class="failed-message">原协作可恢复
+      <div>${btn('takeover', esc(members.find((m) => m.id === leaf.node)?.name) + ' · 新会话接手', 'button compact', leaf.id)}</div></div>`
+  }
   if (job?.status !== 'waiting') return ''
   const issues = records.filter((j) => j.chain === job.chain && recovering(j))
   if (!issues.length) return ''
@@ -745,8 +793,13 @@ function retryWarning(request, reply) {
   return ''
 }
 function failurePanel(request, reply, canRetry) {
-  if (recovering(reply)) return recoveryPanel(reply)
+  if (recovering(reply) || canTakeover(reply)) return recoveryPanel(reply)
+  if (reply.replacedBy) return '<div class="fine">已由新会话接手，原失败记录保留在详情中。</div>'
   if (!reply.error) return ''
+  if (reply.status === 'unknown' || reply.status === 'stopped') {
+    const resume = waitingFor(reply, flow(reply.flow)?.members || [])
+    if (resume) return resume
+  }
   const error = (reply.status === 'failed' && reply.retryReason ? reply.retryReason + ' · ' : '') + failureText(reply)
   if (!canRetry || request.chatOnly || !['failed', 'stopped', 'unknown'].includes(reply.status))
     return `<div class="err">${esc(error)}</div>`
@@ -850,7 +903,8 @@ function chat() {
   htmlKey = draftKey(c)
   const messages = conversation(r, t.id)
   if (newTopic || !messages.hasTeam) showTeam = false
-  const internal = working && !showTeam && activeJob.task === t.id && !messages.turns.some((m) => m.reply === activeJob)
+  const internal = (working || canTakeover(activeJob) || waitingFor(activeJob, f.members)) && !showTeam &&
+    activeJob.task === t.id && !messages.turns.some((m) => m.reply === activeJob)
   const rounds = (showTeam ? messages.all : messages.turns).filter(
     ({ reply }) => reply.status === 'done',
   ).length
@@ -1245,31 +1299,27 @@ function transfer(k, manual = false) {
     sid = r.sid
   const active = handoffFor(sid)
   if (active) return showHandoff(active)
+  const pending = lastJob(r, t.id)
+  if (canTakeover(pending)) return offerTakeover(pending.id)
   if (flowPaused(f)) return msg('请先继续工作流再交接')
   if (records.some((j) => j.flow === f.key && busy(j) && (j.task === t.id ||
       (n.share && taskOf(f, j.task)?.teamId === t.teamId))))
     return msg('相关任务仍在协作，请等它完成再交接')
-  if (!manual && handoffs) return offerHandoff(c)
-  const messages = conversation(r, t.id)
-  const last = (showTeam ? messages.all : messages.turns)
-    .filter(({ reply }) => reply.status === 'done' && !isDispatch(reply))
-    .at(-1)
+  if (!manual && handoffs && (r.verified || sessionJobs(r).some((j) => j.provider))) return offerHandoff(c)
+  const latest = lastJob(r)
   const chosen = manual && $('[name=tool]', overlay)?.value
-  const extra = manual && $('[name=note]', overlay)?.value.trim()
-  const value = [t.name + ' · ' + t.goal, r.note, last && readable(last.request), last?.reply.answer, extra]
-    .filter(Boolean)
-    .join('\n')
-    .slice(-12000)
+  const value = (manual ? $('[name=note]', overlay)?.value : null) ?? handoffDraft(c)
   form(
     '新会话接手 · ' + n.name,
     `<div class="rowswitch"><div class="box"><span class="fine">会话 ${num(r.num)} · 当前</span><h3>${esc(r.tool)}　${r.rounds} 轮</h3></div>${icon('arrow', 20)}<div class="shade">${select('会话 ' + num(r.num + 1) + ' · 接手工具', 'tool', chosen || r.tool, ['Codex', 'DeepSeek'])}</div></div>
  <div class="row fine">${icon('graph', 17)} 保留节点、职责、目录权限、必读资料及原有连线</div>
- ${field('交接摘要 · 可修改', 'note', value, 5)}
+ ${handoffField(value, '交接摘要 · 可修改')}
  <div class="fine remark">${n.share ? '这是跨任务共用会话，接手会影响该成员的所有任务。' : '只交接「' + esc(t.name) + '」的会话。'}新会话只带入任务目标、配置和摘要，不自动重派旧任务。</div>
  <div class="fine row">${icon('lock', 15)} 旧会话只读保留，确认后新旧会话分窗对照。</div>`,
     '确认接手并对照',
     (v) => {
       if (flowPaused(f)) return msg('请先继续工作流再交接')
+      if (latest?.id !== lastJob(r)?.id) return msg('已收到新进展，请重新打开交接窗口核对')
       if (!v.note) return msg('请先填写交接摘要')
       const team = flow(f.key),
         member = team && person(n.id, team)
@@ -1763,6 +1813,7 @@ function showRecord(k) {
   dialog(
     recordName(j) + ' · ' + jobState(j)[0],
     `${recoveryPanel(j, true)}<div class="box">${kv('任务', t.name)}${kv('消息来自', request.source)}${kv('工具', j.tool)}${kv('本轮模型', model)}${kv('会话', j.provider || '尚未建立')}${j.forkedFrom ? kv('分支来源', j.forkedFrom) : ''}${kv('轮次 / 消息', j.turn || '等待中')}${kv('协作编号', j.chain)}</div>
+     ${savedProgress(j)}
      ${history ? `<details ${recovering(j) ? 'open' : ''}><summary>失败记录 · ${j.retryLog.length} 次</summary>${history}</details>` : ''}
      <strong>请求</strong><div class="remark">${esc(readable(request))}</div><strong>原始回复</strong><div class="remark">${esc(j.answer || '暂无')}</div><div class="err">${esc(j.error)}</div>`,
     (busy(j) ? btn('stop', '停止本次协作', 'button stop', j.chain) : '') +
@@ -1885,6 +1936,9 @@ function action(el) {
       break
     case 'record':
       showRecord(k)
+      break
+    case 'takeover':
+      offerTakeover(k)
       break
     case 'retryNow':
     case 'cancelRetry':
@@ -2424,6 +2478,7 @@ function sync(event) {
       showAccount()
       return
     case 'hello':
+      restorable = packet.restorable || {}
       canGrantGlobal = !!packet.globalAccess
       canSwitchAccess = !!packet.accessSwitch
       canDeleteNode = !!packet.deleteNode
@@ -2452,6 +2507,9 @@ function sync(event) {
         command('refreshAccount')
         refreshTimer = setInterval(() => command('refreshAccount'), 5 * 60 * 1000)
       }
+      break
+    case 'forgetRecovery':
+      delete restorable[packet.jobId]
       break
     case 'flowState':
       if (!flowModes || !store) return
@@ -2498,6 +2556,7 @@ function sync(event) {
     case 'board':
       if (packet.dshRoots && packet.rev >= revision) dshRoots = packet.dshRoots
       if (packet.rev <= revision && store) return
+      if (packet.takeover) delete restorable[packet.takeover]
       if (packet.codexRepaired && store && packet.rev === revision + 1) {
         // A background repair must not dismiss a dialog or overwrite a draft.
         const input = $('[name=codex]', overlay)
@@ -2507,13 +2566,22 @@ function sync(event) {
         if (home && runtimeHealth && !runtimeHealth.pending && !runtimeHealth.ok) command('checkRuntime')
         return
       }
-      if (view !== 'none') {
+      if (packet.takeover) {
+        if (view.startsWith('新会话接手') || $('.modal', overlay)?.dataset.record === packet.takeover) dismissModal()
+        if (home) msg('新会话已接手，原协作继续等待回传')
+      } else if (view !== 'none') {
         dismissModal()
         msg('另一窗口已修改配置，本窗已同步')
       }
       store = packet.board
       revision = packet.rev
       drag = null
+      if (home && packet.takeover) {
+        const old = records.find((j) => j.id === packet.takeover)
+        const f = old && flow(old.flow), n = f && person(old.node, f)
+        if (n && matching(n, f).some((s) => resolve(s.id)?.r.sid === old.sid) && !openFor(n, f, old.task))
+          launch(n, f, old.task)
+      }
       break
     case 'reset':
       store = packet.board
@@ -2563,7 +2631,7 @@ function sync(event) {
     }
     case 'job': {
       const i = records.findIndex((j) => j.id === packet.job.id)
-      const recoveryChanged = recovering(packet.job) || recovering(records[i])
+      const recoveryChanged = recovering(packet.job) || recovering(records[i]) || !!packet.job.replacedBy
       if (i < 0) records.push(packet.job)
       else records[i] = packet.job
       if (recoveryChanged && $('.modal', overlay)?.dataset.record === packet.job.id) showRecord(packet.job.id)

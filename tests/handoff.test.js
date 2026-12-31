@@ -81,6 +81,130 @@ test('resume requests are scoped to the observed attempt and blocked jobs requir
   assert.deepEqual(posts.at(-1), { op:'pilot', cmd:'retryNow', jobId:'j', status:'blocked', attempt:1, confirmed:true })
 })
 
+function draft(overlay) {
+  return overlay.innerHTML.match(/<textarea[^>]*name="note"[^>]*>([\s\S]*?)<\/textarea>/)[1]
+}
+
+test('a takeover draft uses only local work for this task and member, without sending anything', () => {
+  const { run, posts, overlay } = fixture()
+  const start = posts.length
+  run(`records.push(...[
+      {task:'side'}, {sid:'older'}, {flow:'other'}, {node:'sibling'}, {chatOnly:true}
+    ].map(fields=>({...records[0], text:'hidden-req', answer:'hidden-answer', ...fields})))
+    records.push({...records[0], id:'j', chain:'branch', source:'上游', text:'完成布局修复',
+      answer:'刚开始核对版本', status:'blocked', canTakeover:true, attempt:2, tool:'Codex',
+      checkpoints:[
+        {at:100, attempt:1, kind:'files', text:'src/layout.js'},
+        {at:101, attempt:1, kind:'progress', text:'证据见 logs/check.txt <tag>'},
+        {at:102, attempt:2, kind:'partial', text:'刚开始核对版本'}
+      ]})
+    transfer('n')`)
+  const note = draft(overlay)
+  assert.match(note, /T-001.*评委.*上游/)
+  assert.match(note, /本轮派工\n完成布局修复/)
+  assert.match(note, /prior/)
+  assert.match(note, /src\/layout.js/)
+  assert.match(note, /logs\/check.txt &lt;tag&gt;/)
+  assert.match(note, /中断片段.*核对版本/)
+  assert.equal(note.split('刚开始核对版本').length, 2)
+  assert.match(note, /避免重复执行/)
+  assert.doesNotMatch(note, /hidden|<tag>/)
+  assert.match(overlay.innerHTML, /已自动保存 3 条/)
+  assert.equal(posts.length, start)
+  run("sheet({note:'   '})")
+  assert.equal(posts.length, start)
+  run("sheet({note:'  只核对 logs/check.txt  '})")
+  assert.deepEqual(posts.at(-1), { op:'pilot', cmd:'takeover', jobId:'j', rev:7, sid:'old',
+    status:'blocked', attempt:2, note:'只核对 logs/check.txt', confirmed:true })
+})
+
+test('a draft from legacy history is marked partial, cannot be submitted after a new attempt', () => {
+  const { run, posts, overlay } = fixture()
+  const start = posts.length
+  run(`Object.assign(records[0], {id:'j', source:'上游', text:'核对版本', answer:'版本 v12 待测',
+      status:'unknown', attempt:1, tool:'Codex'})
+    restorable = {j:['parent']}
+    transfer('n')`)
+  assert.match(draft(overlay), /中断片段.*版本 v12 待测/)
+  run(`records[0]={...records[0],attempt:2}; sheet({note:'outdated'})`)
+  assert.equal(posts.length, start)
+})
+
+test('repeat takeover respects the last approved scope and excludes removed text and raw routing', () => {
+  const { run, overlay } = fixture()
+  run(`records[0].text='旧的范围'
+    records[0].sid='archived'
+    records.push({...records[0],id:'j',sid:'old',takeoverOf:'prior',source:'上游',text:'只核对图表',
+      status:'blocked',canTakeover:true,attempt:1,answer:'\x60\x60\x60agp\\n{"send":[]}'})
+    transfer('n')`)
+  assert.match(draft(overlay), /只核对图表/)
+  assert.doesNotMatch(draft(overlay), /旧的范围|agp|send|prior/)
+  assert.equal(draft(overlay), '只核对图表')
+  run(`records[1].checkpoints=[{at:200,kind:'progress',text:'图表 1 已核对'}]; transfer('n')`)
+  assert.match(draft(overlay), /^只核对图表\n\n本轮进度.*\n.*图表 1 已核对/)
+})
+
+test('manual fallback with no provider uses the current goal, without another shared task or stale confirmation', () => {
+  const { run, posts, overlay } = fixture()
+  const start = posts.length
+  run(`records=[]
+    Object.assign(current(member),{origin:'side',note:'另一项任务'})
+    transfer('n')`)
+  assert.match(overlay.innerHTML, /确认接手并对照/)
+  assert.match(draft(overlay), /第一次讨论/)
+  assert.doesNotMatch(draft(overlay), /另一项任务|undefined/)
+  run(`records.push({id:'newer',sid:'old',task:'first'})
+    sheet({note:'outdated',tool:'Codex'})`)
+  assert.equal(posts.length, start)
+  assert.equal(run('current(member).sid'), 'old')
+})
+
+test('long assignments are marked incomplete and clipped progress is included only once', () => {
+  const { run, overlay } = fixture()
+  run(`const longText = '开头'+'x'.repeat(1000)+'结尾'
+    Object.assign(records[0],{source:'上游',text:'先核实'+'x'.repeat(6800)+'不要写入',answer:longText,
+      status:'blocked',canTakeover:true,attempt:1,
+      checkpoints:[{at:200,kind:'partial',text:handoffExcerpt(longText,800)}]})
+    transfer('n')`)
+  assert.match(draft(overlay), /先核实[\s\S]+不要写入/)
+  assert.match(draft(overlay), /不执行未明确的操作/)
+  assert.equal(draft(overlay).split('开头').length, 2)
+  assert.ok(draft(overlay).length < 24000)
+})
+
+test('manual takeover keeps flagged text out of a fresh request and refuses unconfirmed work', () => {
+  const { run, posts, overlay } = fixture()
+  run(`Object.assign(records[0], { id: 'j', flow: 'team', node: 'n', source: '上游', text: 'old <script>',
+    status: 'blocked', canTakeover: true, retryReason: '内容安全', attempt: 2, tool: 'Codex',
+    checkpoints:[{at:10,attempt:2,kind:'partial',text:'private fragment'}] })
+    transfer('n')`)
+  assert.match(overlay.innerHTML, /确认接手并继续/)
+  assert.match(overlay.innerHTML, /old &lt;script&gt;/)
+  assert.match(draft(overlay), /仅核对已有成果/)
+  assert.doesNotMatch(draft(overlay), /old|script|private fragment|prior/)
+  const start = posts.length
+  run("sheet({note:'new'}); sheet({note:'  ',confirmed:true})")
+  assert.equal(posts.length, start)
+  run("sheet({note:'new',confirmed:true})")
+  assert.deepEqual(posts.at(-1), { op:'pilot', cmd:'takeover', jobId:'j', rev:7, sid:'old',
+    status:'blocked', attempt:2, note:'new', confirmed:true })
+})
+
+test('after restart the parent links to the missing review instead of replaying the original request', () => {
+  const { run, posts } = fixture()
+  run(`Object.assign(records[0], {id:'root', flow:'team', node:'parent', status:'stopped', error:'stopped'})
+    records.push({id:'j', flow:'team', task:'first', sid:'old', node:'n', chain:'x', status:'stopped', attempt:2})
+    restorable = { j:['parent'] }`)
+  assert.equal(run("jobState(records[1])[0]"), '可恢复')
+  const html = run('failurePanel(records[0],records[0],true)')
+  assert.match(html, /新会话接手/)
+  assert.doesNotMatch(html, /data-act="retry"/)
+  assert.doesNotMatch(run('recoveryPanel(records[1])'), /retryNow/)
+  const start = posts.length
+  run("offerTakeover('j'); revision++; sheet({note:'new',confirmed:true})")
+  assert.equal(posts.length, start)
+})
+
 test('right-click acts on the pointed node, confirms impact and only closes matching panes after success', () => {
   const { root, run, posts, overlay } = fixture()
   const popup = {style:{},offsetWidth:204,offsetHeight:160}
@@ -294,6 +418,7 @@ test('an automatic handoff asks the engine first, while manual mode still offers
   run("transfer('n')")
   assert.match(overlay.innerHTML, /开始对话交接/)
   assert.match(overlay.innerHTML, /手动接手/)
+  assert.match(draft(overlay), /上次提问[\s\S]*prior/)
   run("sheet({ tool: 'DeepSeek', note: 'review' })")
   assert.equal(posts.at(-1).cmd, 'handoff')
   assert.equal(posts.at(-1).original, 'a')
@@ -301,6 +426,19 @@ test('an automatic handoff asks the engine first, while manual mode still offers
   run("transfer('n', true)")
   assert.match(overlay.innerHTML, /交接摘要 · 可修改/)
   assert.match(overlay.innerHTML, /prior/)
+})
+
+test('switching to manual keeps exactly the edited draft and never imports feedback JSON', () => {
+  const { run, posts, overlay } = fixture()
+  const start = posts.length
+  run(`records[0].source='协作回传'
+    records[0].text='[{"name":"另一位","reply":"未公开内容"}]'
+    transfer('n')`)
+  assert.doesNotMatch(draft(overlay), /未公开内容|另一位/)
+  overlay.querySelector = (s) => s === '[name=note]' ? { value:'改好的一句话' } : null
+  run("transfer('n', true)")
+  assert.equal(draft(overlay), '改好的一句话')
+  assert.equal(posts.length, start)
 })
 
 test('the two panes identify their roles, escape messages and can cancel from either side', () => {

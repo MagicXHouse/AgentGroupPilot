@@ -1829,6 +1829,27 @@ small,
 .modal.node-config {
   width: 800px;
 }
+.modal:has(.handoff-note) {
+  width: 780px;
+}
+.modal:has(.handoff-note) .mcontent > * {
+  flex-shrink: 0;
+}
+.handoff-note .field textarea {
+  height: clamp(200px, 35vh, 460px);
+  resize: vertical;
+  line-height: 1.7;
+}
+.handoff-note small,
+.saved-progress small {
+  display: block;
+  margin-top: 6px;
+}
+.saved-progress summary {
+  color: var(--action);
+  cursor: pointer;
+  font-size: 13px;
+}
 .global-badge {
   display: inline-block;
   flex-shrink: 0;
